@@ -2,6 +2,7 @@ import sys
 
 from .checker import check
 from .interp import call
+from .prover import verify
 from .syntax import RppError, parse
 
 
@@ -18,12 +19,14 @@ def main(argv):
             print("\n".join(errors))
             return 1
         if command == "check":
-            clauses = sum(len(f.requires) + len(f.ensures)
-                          for f in functions.values() if f.body)
+            results = verify(functions)
+            unproven = [r for r in results if not r[0]]
             foreign = [f.name for f in functions.values() if f.body is None]
             print("build report")
-            print("  proven    0 contract clauses (no prover yet)")
-            print(f"  checked   {clauses} contract clauses, at run time")
+            print(f"  proven    {len(results) - len(unproven)}")
+            print(f"  checked   {len(unproven)} at run time")
+            for _, line, what in unproven:
+                print(f"    line {line}: {what}")
             print(f"  assumed   {len(foreign)} foreign functions {' '.join(foreign)}")
             return 0
         entry = functions.get("main")

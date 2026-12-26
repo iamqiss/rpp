@@ -1,0 +1,21 @@
+fn min(a: u64, b: u64) -> (m: u64)
+    ensures { m <= a && m <= b }
+    effects {}
+{
+    if a < b { a } else { b }
+}
+
+// The subtraction is safe only because of what min promises.
+fn take(balance: u64, wanted: u64) -> (left: u64)
+    ensures { left <= balance }
+    effects {}
+{
+    balance - min(balance, wanted)
+}
+
+// The prover cannot rule out overflow here, so it stays a run-time check.
+fn next(x: u64) -> (y: u64)
+    effects {}
+{
+    x + 1
+}

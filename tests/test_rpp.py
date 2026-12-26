@@ -1,7 +1,9 @@
+import random
 import unittest
 
 from rpp.checker import check
 from rpp.interp import call
+from rpp.prover import verify
 from rpp.syntax import RppError, parse
 
 
@@ -48,6 +50,48 @@ class RppTests(unittest.TestCase):
     def test_type_error(self):
         _, errors = load("fn f() -> (r: u64) effects {} { true }")
         self.assertIn("expected u64", errors[0])
+
+    def proven(self, source):
+        functions, errors = load(source)
+        self.assertEqual(errors, [])
+        return all(result[0] for result in verify(functions))
+
+    def test_proves_guarded_subtraction(self):
+        self.assertTrue(self.proven(
+            "fn f(a: u64, b: u64) -> (r: u64) ensures { r <= a } effects {}"
+            "{ if b <= a { a - b } else { 0 } }"))
+
+    def test_does_not_prove_unsafe_code(self):
+        for body in ("a - 1", "a + 1", "a * a", "10 / a"):
+            self.assertFalse(self.proven(
+                f"fn f(a: u64) -> (r: u64) effects {{}} {{ {body} }}"), body)
+
+    def test_proven_programs_never_fail(self):
+        """Random programs: whatever is fully proven must run cleanly."""
+        rng = random.Random(1)
+
+        def expr(depth):
+            if depth == 0 or rng.random() < 0.3:
+                return rng.choice(["a", "b", "0", "1", "3"])
+            x, y = expr(depth - 1), expr(depth - 1)
+            if rng.random() < 0.3:
+                test = rng.choice(["<", "<=", "==", "!="])
+                return f"(if {x} {test} {y} {{ {expr(depth - 1)} }} else {{ {y} }})"
+            return f"({x} {rng.choice('+-*')} {y})"
+
+        verified = 0
+        for _ in range(100):
+            test = rng.choice(["<", "<=", "==", "!=", ">="])
+            source = (
+                "fn f(a: u64, b: u64) -> (r: u64) requires { a <= 4 && b <= 4 }"
+                f" ensures {{ r {test} {expr(2)} }} effects {{}} {{ {expr(3)} }}")
+            if self.proven(source):
+                verified += 1
+                functions = parse(source)
+                for a in range(5):
+                    for b in range(5):
+                        call(functions, "f", [a, b])
+        self.assertGreater(verified, 10)
 
 
 if __name__ == "__main__":

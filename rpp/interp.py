@@ -1,4 +1,7 @@
-"""Run a checked program, testing every contract at run time."""
+"""Run a checked program, testing every contract at run time.
+
+Contracts use mathematical integers. Code uses u64 and stops on overflow.
+"""
 import operator
 
 from .syntax import RppError
@@ -15,45 +18,47 @@ def call(functions, name, args):
         raise RppError(fn.line, f"cannot run foreign function {name}")
     params = {p: value for (p, _), value in zip(fn.params, args)}
     for clause in fn.requires:
-        if not evaluate(functions, clause, params):
+        if not evaluate(functions, clause, params, True):
             raise RppError(clause[1], f"requires failed calling {name}{tuple(args)}")
     result = evaluate(functions, fn.body, params)
     after = {**params, fn.result[0]: result}
     for clause in fn.ensures:
-        if not evaluate(functions, clause, after):
+        if not evaluate(functions, clause, after, True):
             raise RppError(clause[1], f"{name} broke its promise (ensures)")
     return result
 
 
-def evaluate(functions, node, env):
+def evaluate(functions, node, env, spec=False):
     kind, line = node[0], node[1]
     if kind in ("int", "bool"):
         return node[2]
     if kind == "var":
         return env[node[2]]
     if kind == "not":
-        return not evaluate(functions, node[2], env)
+        return not evaluate(functions, node[2], env, spec)
     if kind == "block":
         inner = dict(env)
         for name, value in node[2]:
-            inner[name] = evaluate(functions, value, inner)
-        return evaluate(functions, node[3], inner)
+            inner[name] = evaluate(functions, value, inner, spec)
+        return evaluate(functions, node[3], inner, spec)
     if kind == "if":
-        branch = node[3] if evaluate(functions, node[2], env) else node[4]
-        return evaluate(functions, branch, env)
+        branch = node[3] if evaluate(functions, node[2], env, spec) else node[4]
+        return evaluate(functions, branch, env, spec)
     if kind == "call":
-        args = [evaluate(functions, a, env) for a in node[3]]
+        args = [evaluate(functions, a, env, spec) for a in node[3]]
+        if any(not 0 <= a < 2**64 for a in args):
+            raise RppError(line, f"argument to {node[2]} is outside u64")
         return call(functions, node[2], args)
     _, _, op, left, right = node
-    a = evaluate(functions, left, env)
+    a = evaluate(functions, left, env, spec)
     if op == "&&":
-        return a and evaluate(functions, right, env)
+        return a and evaluate(functions, right, env, spec)
     if op == "||":
-        return a or evaluate(functions, right, env)
-    b = evaluate(functions, right, env)
+        return a or evaluate(functions, right, env, spec)
+    b = evaluate(functions, right, env, spec)
     if op in ("/", "%") and b == 0:
         raise RppError(line, "division by zero")
     value = OPS[op](a, b)
-    if op in ("+", "-", "*") and not 0 <= value < 2**64:
+    if not spec and op in ("+", "-", "*") and not 0 <= value < 2**64:
         raise RppError(line, f"u64 overflow: {a} {op} {b}")
     return value
