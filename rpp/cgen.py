@@ -149,6 +149,22 @@ class Writer:
             return self.block_value(node, env, spec)
         if kind == "if":
             return self.branch(node, env, spec)
+        if kind == "struct":
+            _, _, name, inits = node
+            parts = []
+            for _, _, field, expr in inits:
+                value = self.expr(expr, env, spec)
+                fit = spec and value.kind == "u64"
+                code = f"rt_fit({value.code}, {line})" if fit else value.code
+                parts.append(f".f_{field} = {code}")
+            return self.hold(f"(rpps_{name}){{{', '.join(parts)}}}", name, spec)
+        if kind == "field":
+            base = self.expr(node[2], env, spec)
+            type_ = dict(self.functions.structs[base.kind])[node[3]]
+            code = f"{base.code}.f_{node[3]}"
+            if spec and type_ == "u64":
+                code = f"((rt_num){code})"
+            return Value(code, type_)
         if kind == "array":
             return self.array(node, env, spec)
         if kind == "index":
@@ -325,7 +341,9 @@ class Writer:
 def ctype(kind, spec):
     if kind == "u64":
         return "rt_num" if spec else "uint64_t"
-    return "bool" if kind == "bool" else "rt_slice"
+    if kind in ("bool", "[u64]"):
+        return "bool" if kind == "bool" else "rt_slice"
+    return f"rpps_{kind}"
 
 
 def signature(fn, name=None):
@@ -338,10 +356,29 @@ def find_compiler():
         filter(shutil.which, ("clang", "gcc", "cc")), None)
 
 
-def c_main(entry, free_all):
+def c_show(code, kind, structs):
+    """C statements that print a value the way the interpreter does."""
+    if kind == "u64":
+        return [f'printf("%" PRIu64, {code});']
+    if kind == "bool":
+        return [f'fputs({code} ? "true" : "false", stdout);']
+    if kind == "[u64]":
+        return ["putchar('[');",
+                f"for (uint64_t i = 0; i < {code}.len; i++) "
+                f'printf("%s%" PRIu64, i ? ", " : "", {code}.data[i]);',
+                "putchar(']');"]
+    lines = [f'fputs("{kind} {{ ", stdout);']
+    for i, (field, type_) in enumerate(structs[kind]):
+        lines.append(f'fputs("{", " if i else ""}{field}: ", stdout);')
+        lines += c_show(f"{code}.f_{field}", type_, structs)
+    return lines + ['fputs(" }", stdout);']
+
+
+def c_main(entry, free_all, structs):
     kinds = [kind for _, kind in entry.params]
     if kinds not in ([], ["[u64]"]):
         return []
+    result = entry.result[1]
     lines = ["#ifndef RPP_NO_MAIN", "int main(int argc, char **argv) {"]
     if kinds:
         lines += [
@@ -349,21 +386,12 @@ def c_main(entry, free_all):
             "size_t n = strlen(argv[1]);",
             "uint64_t *bytes = rt_alloc(n);",
             "for (size_t i = 0; i < n; i++) bytes[i] = (unsigned char)argv[1][i];",
-            f"{ctype(entry.result[1], False)} r = rpp_main((rt_slice){{bytes, n}});"]
+            f"{ctype(result, False)} r = rpp_main((rt_slice){{bytes, n}});"]
     else:
         lines += ["(void)argc; (void)argv;",
-                  f"{ctype(entry.result[1], False)} r = rpp_main();"]
-    kind = entry.result[1]
-    if kind == "u64":
-        lines.append('printf("%" PRIu64 "\\n", r);')
-    elif kind == "bool":
-        lines.append('puts(r ? "True" : "False");')
-    else:
-        lines += ["putchar('[');",
-                  'for (uint64_t i = 0; i < r.len; i++) '
-                  'printf("%s%" PRIu64, i ? ", " : "", r.data[i]);',
-                  'puts("]");']
-    return lines + [f"{free_all}();", "return 0;", "}", "#endif"]
+                  f"{ctype(result, False)} r = rpp_main();"]
+    lines += c_show("r", result, structs)
+    return lines + ["putchar('\\n');", f"{free_all}();", "return 0;", "}", "#endif"]
 
 
 def generate(functions, stem):
@@ -377,6 +405,9 @@ def generate(functions, stem):
               "typedef struct { const uint64_t *data; uint64_t len; } rt_slice;",
               "#endif",
               f"void {free_all}(void);    /* frees every slice R++ allocated */", ""]
+    for name, fields in functions.structs.items():
+        inside = " ".join(f"{ctype(kind, False)} f_{f};" for f, kind in fields)
+        header.append(f"typedef struct {{ {inside} }} rpps_{name};")
     for fn in functions.values():
         if fn.body is None:
             header.append(signature(fn, fn.name) + ";    /* you provide this */")
@@ -389,5 +420,5 @@ def generate(functions, stem):
     entry = functions.get("main")
     source = [f'#include "{stem}.h"', RUNTIME.replace("FREE_ALL", free_all),
               *writer.statics, *writer.lines,
-              *(c_main(entry, free_all) if entry else [])]
+              *(c_main(entry, free_all, functions.structs) if entry else [])]
     return "\n".join(header) + "\n", "\n".join(source) + "\n"

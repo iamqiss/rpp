@@ -11,15 +11,23 @@ class RppError(Exception):
 TOKEN = re.compile(r"""
     (?P<skip>[ \t\r]+|//[^\n]*)|(?P<nl>\n)|
     (?P<int>\d+)|(?P<name>[A-Za-z_]\w*)|(?P<str>"[^"\\\n]*")|
-    (?P<op>->|==|!=|<=|>=|&&|\|\||[-+*/%<>!=(){}\[\],:;])
+    (?P<op>->|==|!=|<=|>=|&&|\|\||[-+*/%<>!=(){}\[\],.:;])
 """, re.VERBOSE)
 
 KEYWORDS = {"fn", "extern", "let", "if", "else", "true", "false",
             "requires", "ensures", "effects",
-            "mut", "while", "invariant", "decreases"}
+            "mut", "while", "invariant", "decreases", "struct"}
 
 LEVELS = [["||"], ["&&"], ["==", "!=", "<", "<=", ">", ">="],
           ["+", "-"], ["*", "/", "%"]]
+
+
+class Program(dict):
+    """Functions by name. Also carries the declared structs."""
+
+    def __init__(self, structs):
+        super().__init__()
+        self.structs = structs    # name -> [(field, type)]
 
 
 @dataclass
@@ -55,6 +63,11 @@ def lex(source):
 class Parser:
     def __init__(self, source):
         self.tokens, self.i = lex(source), 0
+        self.structs = {}
+        # Knowing every struct name up front tells "Name {" apart from "if x {".
+        self.struct_names = {
+            name[1] for word, name in zip(self.tokens, self.tokens[1:])
+            if word[1] == "struct" and name[0] == "name"}
 
     @property
     def peek(self):
@@ -74,13 +87,36 @@ class Parser:
         return False
 
     def program(self):
-        functions = {}
+        functions = Program(self.structs)
         while self.peek[0] != "eof":
+            if self.accept("struct"):
+                self.struct()
+                continue
             fn = self.function()
             if fn.name in functions:
                 raise RppError(fn.line, f"function {fn.name} is defined twice")
             functions[fn.name] = fn
         return functions
+
+    def struct(self):
+        kind, name, line = self.take(kind="name")
+        if name in self.structs or name in ("u64", "bool", "len"):
+            raise RppError(line, f"{name} cannot be declared as a struct")
+        self.take("{")
+        fields = []
+        while not self.accept("}"):
+            field, type_ = self.typed_name()
+            if field in dict(fields):
+                raise RppError(line, f"{name} has two fields called {field}")
+            if type_ in self.struct_names and type_ not in self.structs:
+                raise RppError(line, f"declare {type_} before using it in {name}")
+            fields.append((field, type_))
+            if not self.accept(","):
+                self.take("}")
+                break
+        if not fields:
+            raise RppError(line, f"{name} needs at least one field")
+        self.structs[name] = fields
 
     def typed_name(self):
         name = self.take(kind="name")[1]
@@ -90,7 +126,7 @@ class Parser:
             self.take("]")
             return name, "[u64]"
         type_tok = self.take(kind="name")
-        if type_tok[1] not in ("u64", "bool"):
+        if type_tok[1] not in {"u64", "bool"} | self.struct_names:
             raise RppError(type_tok[2], f"unknown type {type_tok[1]}")
         return name, type_tok[1]
 
@@ -163,6 +199,8 @@ class Parser:
                         continue
                     self.i = start
                 value = self.expr()
+                if self.peek[1] == "=":
+                    raise RppError(at, "only a whole variable can be assigned")
                 self.take("}")
                 break
         return ("block", line, statements, value)
@@ -207,11 +245,19 @@ class Parser:
         if self.accept("!"):
             return ("not", line, self.unary())
         node = self.primary()
-        while self.peek[1] == "[":
-            line = self.take()[2]
-            node = ("index", line, node, self.expr())
-            self.take("]")
+        while self.peek[1] in ("[", "."):
+            _, text, line = self.take()
+            if text == "[":
+                node = ("index", line, node, self.expr())
+                self.take("]")
+            else:
+                node = ("field", line, node, self.take(kind="name")[1])
         return node
+
+    def field_value(self):
+        _, field, line = self.take(kind="name")
+        self.take(":")
+        return ("init", line, field, self.expr())
 
     def primary(self):
         kind, text, line = self.take()
@@ -236,6 +282,14 @@ class Parser:
             other = self.block() if self.accept("else") else None
             return ("if", line, cond, then, other)
         if kind == "name":
+            if text in self.struct_names and self.accept("{"):
+                inits = []
+                while not self.accept("}"):
+                    inits.append(self.field_value())
+                    if not self.accept(","):
+                        self.take("}")
+                        break
+                return ("struct", line, text, inits)
             if not self.accept("("):
                 return ("var", line, text)
             return ("call", line, text, self.items(")"))

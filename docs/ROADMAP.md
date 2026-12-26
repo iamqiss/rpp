@@ -11,7 +11,10 @@
 - [x] 4. Compile to C, so it can be called from C
 - [ ] 4b. Call it from Rust
 - [x] 5. A panic-free number parser (its output is tested, not proven)
-- [ ] 6. Self-hosting: rewrite R++ in R++ (needs structs, enums,
-      growable memory and compiling to native code)
+- [x] 6a. Structs
+- [ ] 6b. Enums and `match`
+- [ ] 6c. Growable memory
+- [ ] 6d. The lexer, written in R++
+- [ ] 6. Self-hosting: rewrite R++ in R++ (needs the steps above)
 
 Later: the bare-metal profile, then the hosted profile.

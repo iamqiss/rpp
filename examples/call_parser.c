@@ -8,8 +8,8 @@
 
 int main(void) {
     const uint64_t text[] = {'3', '1', '3', '3', '7'};
-    rt_slice out = rpp_parse((rt_slice){text, 5});
-    if (out.data[0]) printf("C got %" PRIu64 " from R++\n", out.data[1]);
+    rpps_Parsed out = rpp_parse((rt_slice){text, 5});
+    if (out.f_ok) printf("C got %" PRIu64 " from R++\n", out.f_value);
     parser_free_all();
     return 0;
 }

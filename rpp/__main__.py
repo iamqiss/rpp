@@ -4,7 +4,7 @@ import sys
 
 from .cgen import find_compiler, generate
 from .checker import check
-from .interp import call
+from .interp import call, show
 from .prover import panic_errors, verify
 from .syntax import RppError, parse
 
@@ -74,7 +74,7 @@ def main(argv):
             return 1
         args = [tuple(text.encode("utf-8", "surrogateescape")) for text in given]
         result = call(functions, "main", args)
-        print(list(result) if isinstance(result, tuple) else result)
+        print(show(result))
         return 0
     except RecursionError:
         print("stopped: recursion or nesting too deep for this prototype")

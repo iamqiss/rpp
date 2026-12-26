@@ -46,6 +46,9 @@ def check_function(fn, functions, called):
     names = [n for n, _ in fn.params] + [fn.result[0]]
     if len(names) != len(set(names)):
         raise RppError(fn.line, "parameter and result names must be different")
+    for name in names:
+        if name in functions.structs:
+            raise RppError(fn.line, f"{name} is a struct, so it cannot name a value")
 
     def infer(node, env, in_contract):
         kind, line = node[0], node[1]
@@ -63,6 +66,21 @@ def check_function(fn, functions, called):
         if kind == "block":
             # Inside an expression, outer variables cannot be assigned.
             return block(node, env, set(), in_contract)
+        if kind == "struct":
+            _, _, name, inits = node
+            fields = dict(functions.structs[name])
+            if sorted(init[2] for init in inits) != sorted(fields):
+                raise RppError(line, f"{name} needs each of these fields once: "
+                                     f"{', '.join(fields)}")
+            for _, _, field, value in inits:
+                expect(value, fields[field], env, in_contract)
+            return name
+        if kind == "field":
+            base = infer(node[2], env, in_contract)
+            fields = dict(functions.structs.get(base, []))
+            if node[3] not in fields:
+                raise RppError(line, f"{base} has no field {node[3]}")
+            return fields[node[3]]
         if kind == "array":
             for item in node[2]:
                 expect(item, "u64", env, in_contract)
@@ -88,8 +106,8 @@ def check_function(fn, functions, called):
                 return "bool"
             if op in ("==", "!="):
                 kind_of_left = infer(left, env, in_contract)
-                if kind_of_left == "[u64]":
-                    raise RppError(line, "slices cannot be compared")
+                if kind_of_left == "[u64]" or kind_of_left in functions.structs:
+                    raise RppError(line, "slices and structs cannot be compared")
                 expect(right, kind_of_left, env, in_contract)
                 return "bool"
             expect(left, "u64", env, in_contract)
@@ -135,6 +153,8 @@ def check_function(fn, functions, called):
             raise RppError(line, "contracts can only use a plain let")
         if kind == "let":
             _, _, name, is_mutable, value = node
+            if name in functions.structs:
+                raise RppError(line, f"{name} is a struct, so it cannot name a value")
             if name in env:
                 raise RppError(line, f"{name} is already declared")
             env[name] = infer(value, env, in_contract)

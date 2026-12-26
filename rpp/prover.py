@@ -5,7 +5,7 @@ cannot settle stays a run-time check. See docs/SEMANTICS.md.
 
 A number is a dict {symbol: coefficient}, with the constant under "".
 A formula is a tuple: ("and", ...), ("or", ...), ("le", n) meaning n <= 0,
-or ("bool", symbol, wanted_value). A slice is a Slice.
+or ("bool", symbol, wanted_value). A slice is a Slice and a struct a Record.
 """
 from math import gcd
 
@@ -15,6 +15,11 @@ TRUE, FALSE = ("and",), ("or",)
 
 class GiveUp(Exception):
     pass
+
+
+class Record:
+    def __init__(self, name, fields):
+        self.name, self.fields = name, fields
 
 
 class Slice:
@@ -126,7 +131,7 @@ def may_trap(node):
         return any(may_trap(n) for n in node)
     if not isinstance(node, tuple):
         return False
-    if node[0] == "array" or (node[0] == "call" and node[2] != "len"):
+    if node[0] in ("array", "struct") or (node[0] == "call" and node[2] != "len"):
         return True
     if node[0] == "binary" and node[2] in ("/", "%"):
         right = node[4]
@@ -155,6 +160,9 @@ class Prover:
         self.traps = []      # bounds a contract needs in order not to fail
 
     def symbol(self, kind):
+        if kind in self.functions.structs:
+            return Record(kind, {field: self.symbol(type_)
+                                 for field, type_ in self.functions.structs[kind]})
         self.count += 1
         name = f"s{self.count}"
         if kind == "bool":
@@ -216,6 +224,11 @@ class Prover:
 
     def choose(self, cond, a, b):
         """The value that is a when cond holds and b when it does not."""
+        if isinstance(a, Record):
+            return Record(a.name, {
+                f: a.fields[f] if a.fields[f] is b.fields[f]
+                else self.choose(cond, a.fields[f], b.fields[f])
+                for f in a.fields})
         if isinstance(a, tuple):
             return ("or", ("and", cond, a), ("and", neg(cond), b))
         if isinstance(a, Slice):
@@ -233,7 +246,8 @@ class Prover:
         out = dict(env)
         for name in sorted(names & env.keys()):
             old = env[name]
-            out[name] = self.symbol("[u64]" if isinstance(old, Slice) else
+            out[name] = self.symbol(old.name if isinstance(old, Record) else
+                                    "[u64]" if isinstance(old, Slice) else
                                     "bool" if isinstance(old, tuple) else "u64")
         return out
 
@@ -316,6 +330,12 @@ class Prover:
             for name in env:
                 env[name] = inner[name]
             return out
+        if kind == "struct":
+            return Record(node[2], {
+                field: self.value(value, env, path, spec)
+                for _, _, field, value in node[3]})
+        if kind == "field":
+            return self.value(node[2], env, path, spec).fields[node[3]]
         if kind == "array":
             items = [self.value(e, env, path, spec) for e in node[2]]
             self.count += 1

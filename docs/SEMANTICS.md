@@ -1,7 +1,7 @@
 # Core language semantics (informal)
 
 ## Values and evaluation
-- Types are `u64`, `bool` and `[u64]`. Values never change,
+- Types are `u64`, `bool`, `[u64]` and structs. Values never change,
   but a variable declared with `let mut` can be given a new one.
 - A name cannot be declared again while it is in scope.
 - Arguments and operands are evaluated left to right. `&&` and `||` skip the
@@ -15,6 +15,13 @@
 - `len(s)` is its length and `s[i]` reads an element. Reading outside the
   slice stops the program, in code and in contracts alike.
 - Slices cannot be changed or compared, so no ownership rules are needed yet.
+
+## Structs
+- `struct P { x: u64, ok: bool }`, made with `P { x: 1, ok: true }` and read
+  with `p.x`. A field can be a `u64`, `bool`, slice or earlier struct.
+- Structs cannot be compared, and one field cannot be assigned on its own:
+  give a `mut` variable a whole new struct.
+- A variable cannot share its name with a struct.
 
 ## Loops
 - `while cond invariant { .. } decreases { .. } { body }`

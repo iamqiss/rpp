@@ -6,7 +6,7 @@ import unittest
 
 from rpp.cgen import find_compiler, generate
 from rpp.checker import check
-from rpp.interp import call
+from rpp.interp import call, show
 from rpp.prover import panic_errors, verify
 from rpp.syntax import RppError, parse
 
@@ -173,9 +173,10 @@ class RppTests(unittest.TestCase):
         for text in ["", "0", "007", "2026", "12a", "-1", " 1", str(limit - 1),
                      str(limit), "9" * 30]:
             fits = text.isdigit() and int(text) < limit
+            result = call(functions, "main", [tuple(text.encode())])
             self.assertEqual(
-                call(functions, "main", [tuple(text.encode())]),
-                (1, int(text)) if fits else (0, 0), text)
+                result.fields,
+                {"ok": fits, "value": int(text) if fits else 0}, text)
 
     def test_strings_are_byte_slices(self):
         self.assertEqual(self.run_main(
@@ -199,7 +200,8 @@ class RppTests(unittest.TestCase):
     def test_compiled_examples(self):
         for name, args, output in [
                 ("bank", [], "70"), ("slices", [], "60"), ("loops", [], "60"),
-                ("parser", ["2026"], "[1, 2026]"), ("parser", ["12a"], "[0, 0]")]:
+                ("parser", ["2026"], "Parsed { ok: true, value: 2026 }"),
+                ("parser", ["12a"], "Parsed { ok: false, value: 0 }")]:
             self.assertEqual(self.compiled(name, *args).stdout.strip(), output, name)
 
     @unittest.skipUnless(find_compiler(), "no C compiler")
@@ -214,6 +216,48 @@ class RppTests(unittest.TestCase):
         self.assertEqual(errors, [])
         with self.assertRaises(RppError):
             generate(functions, "f")
+
+    NESTED = ("struct Point { x: u64, y: u64 }"
+              "struct Box { at: Point, open: bool, tags: [u64] }"
+              "fn main() -> (r: Box) effects {} {"
+              " let mut b = Box { at: Point { y: 2, x: 1 }, open: false, tags: [] };"
+              " if b.at.x < b.at.y {"
+              "   b = Box { at: b.at, open: true, tags: [b.at.y] }; }"
+              " b }")
+
+    def test_structs_run_and_print(self):
+        self.assertEqual(
+            show(self.run_main(self.NESTED)),
+            "Box { at: Point { x: 1, y: 2 }, open: true, tags: [2] }")
+
+    def test_proofs_follow_struct_fields(self):
+        head = ("struct P { x: u64 } fn f(p: P) -> (r: u64) effects {} ")
+        self.assertTrue(self.proven(
+            head + "{ if p.x < 9 { p.x + 1 } else { 0 } }"))
+        self.assertFalse(self.proven(head + "{ p.x + 1 }"))
+
+    def test_struct_mistakes(self):
+        for body, message in [
+                ("P { }.x", "needs each of these fields"),
+                ("P { x: true }.x", "expected u64"),
+                ("P { x: 1 }.y", "has no field y"),
+                ("if P { x: 1 } == P { x: 1 } { 1 } else { 0 }", "compared")]:
+            _, errors = load(
+                "struct P { x: u64 } fn f() -> (r: u64) effects {} { %s }" % body)
+            self.assertIn(message, errors[0], body)
+
+    @unittest.skipUnless(find_compiler(), "no C compiler")
+    def test_compiled_structs(self):
+        functions = parse(self.NESTED)
+        with tempfile.TemporaryDirectory() as folder:
+            program = os.path.join(folder, "boxes")
+            for suffix, text in zip((".h", ".c"), generate(functions, "boxes")):
+                with open(program + suffix, "w", encoding="utf-8") as out:
+                    out.write(text)
+            subprocess.run([find_compiler(), "-std=c11", "-o", program,
+                            program + ".c"], check=True)
+            done = subprocess.run([program], capture_output=True, text=True)
+        self.assertEqual(done.stdout.strip(), show(self.run_main(self.NESTED)))
 
     def test_proven_programs_never_fail(self):
         """Random programs: whatever is fully proven must run cleanly."""

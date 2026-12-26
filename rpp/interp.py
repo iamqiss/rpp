@@ -3,6 +3,7 @@
 Contracts use mathematical integers. Code uses u64 and stops on overflow.
 """
 import operator
+from dataclasses import dataclass
 
 from .syntax import RppError
 
@@ -10,6 +11,24 @@ OPS = {"+": operator.add, "-": operator.sub, "*": operator.mul,
        "/": operator.floordiv, "%": operator.mod,
        "==": operator.eq, "!=": operator.ne, "<": operator.lt,
        "<=": operator.le, ">": operator.gt, ">=": operator.ge}
+
+
+@dataclass
+class Struct:
+    name: str
+    fields: dict    # in declaration order
+
+
+def show(value):
+    """A value written the way R++ source would write it."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, tuple):
+        return f"[{', '.join(map(show, value))}]"
+    if isinstance(value, Struct):
+        inside = ", ".join(f"{k}: {show(v)}" for k, v in value.fields.items())
+        return f"{value.name} {{ {inside} }}"
+    return str(value)
 
 
 def call(functions, name, args):
@@ -79,6 +98,15 @@ def evaluate(functions, node, env, spec=False):
         for name in env:
             env[name] = inner[name]
         return result
+    if kind == "struct":
+        _, _, name, inits = node
+        given = {field: evaluate(functions, value, env, spec)
+                 for _, _, field, value in inits}
+        if any(type(v) is int and not 0 <= v < 2**64 for v in given.values()):
+            raise RppError(line, "field value is outside u64")
+        return Struct(name, {f: given[f] for f, _ in functions.structs[name]})
+    if kind == "field":
+        return evaluate(functions, node[2], env, spec).fields[node[3]]
     if kind == "array":
         items = tuple(evaluate(functions, e, env, spec) for e in node[2])
         if any(not 0 <= item < 2**64 for item in items):
