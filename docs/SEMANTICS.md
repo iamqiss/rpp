@@ -61,6 +61,18 @@
 `run FILE INPUT` passes the bytes of `INPUT` to `main(x: [u64])`. No caller
 proves anything about `main`, so its `requires` is a check like any other.
 
+## Compiling to C
+- `build` writes C11 to `build/`. It needs a 64-bit target.
+- Compiled programs keep every check, including proven ones.
+- A contract whose numbers could pass 2^126, such as `a * a`, is refused.
+- C callers prove nothing, so each function tests its own `requires`. A C
+  caller must still pass slices whose pointer and length are true.
+- A failed check prints a message and exits the whole program, even when C
+  code made the call.
+- Slices that R++ creates live until you call `NAME_free_all()`. Constant ones
+  are never allocated.
+- The values returned by `extern` functions are tested against `ensures`.
+
 ## Trusted
-The parser, checker, prover and Python itself. The prover has tests, but no
+The parser, checker, prover, C backend, C compiler and Python itself. The prover has tests, but no
 formal proof of its own correctness. Proven checks still run for now.

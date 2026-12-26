@@ -1,0 +1,393 @@
+"""Translate a checked program to C11.
+
+Every check stays in the output, proven or not, so a mistake in the prover
+cannot turn into memory corruption. Each step gets its own C statement, which
+keeps R++'s left-to-right order.
+"""
+import os
+import re
+import shutil
+
+from .syntax import RppError
+
+U64 = 2**64 - 1
+LIMIT = 2**126    # contract numbers must stay inside C's signed 128 bits
+
+RUNTIME = r"""#ifdef __clang__    /* harmless patterns in generated code */
+#pragma clang diagnostic ignored "-Wparentheses-equality"
+#pragma clang diagnostic ignored "-Wtautological-compare"
+#endif
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifndef __SIZEOF_INT128__
+#error "R++ needs a 64-bit target"
+#endif
+typedef __int128 rt_num;    /* numbers inside contracts */
+
+static void rt_fail(int line, const char *message) {
+    fprintf(stderr, "line %d: %s\n", line, message);
+    exit(1);
+}
+
+struct rt_block { struct rt_block *next; uint64_t data[]; };
+static struct rt_block *rt_blocks;
+
+static inline uint64_t *rt_alloc(size_t count) {
+    struct rt_block *b = malloc(sizeof *b + count * sizeof(uint64_t));
+    if (!b) rt_fail(0, "out of memory");
+    b->next = rt_blocks;
+    rt_blocks = b;
+    return b->data;
+}
+
+void FREE_ALL(void) {
+    while (rt_blocks) {
+        struct rt_block *next = rt_blocks->next;
+        free(rt_blocks);
+        rt_blocks = next;
+    }
+}
+
+static inline uint64_t rt_add(uint64_t a, uint64_t b, int line) {
+    uint64_t r;
+    if (__builtin_add_overflow(a, b, &r)) rt_fail(line, "u64 overflow");
+    return r;
+}
+static inline uint64_t rt_sub(uint64_t a, uint64_t b, int line) {
+    uint64_t r;
+    if (__builtin_sub_overflow(a, b, &r)) rt_fail(line, "u64 overflow");
+    return r;
+}
+static inline uint64_t rt_mul(uint64_t a, uint64_t b, int line) {
+    uint64_t r;
+    if (__builtin_mul_overflow(a, b, &r)) rt_fail(line, "u64 overflow");
+    return r;
+}
+static inline uint64_t rt_div(uint64_t a, uint64_t b, int line) {
+    if (!b) rt_fail(line, "division by zero");
+    return a / b;
+}
+static inline uint64_t rt_mod(uint64_t a, uint64_t b, int line) {
+    if (!b) rt_fail(line, "division by zero");
+    return a % b;
+}
+/* Contracts divide like mathematics: the quotient rounds down. */
+static inline rt_num rt_floordiv(rt_num a, rt_num b, int line) {
+    if (!b) rt_fail(line, "division by zero");
+    return a / b - (a % b != 0 && (a < 0) != (b < 0));
+}
+static inline rt_num rt_floormod(rt_num a, rt_num b, int line) {
+    if (!b) rt_fail(line, "division by zero");
+    rt_num r = a % b;
+    return r != 0 && (r < 0) != (b < 0) ? r + b : r;
+}
+static inline uint64_t rt_at(rt_slice s, rt_num i, int line) {
+    if (i < 0 || i >= (rt_num)s.len) rt_fail(line, "index out of bounds");
+    return s.data[(uint64_t)i];
+}
+static inline uint64_t rt_fit(rt_num x, int line) {
+    if (x < 0 || x > (rt_num)UINT64_MAX) rt_fail(line, "value is outside u64");
+    return (uint64_t)x;
+}
+"""
+
+
+class Value:
+    def __init__(self, code, kind, bound=U64):
+        self.code, self.kind, self.bound = code, kind, bound
+
+
+class Writer:
+    def __init__(self, functions):
+        self.functions = functions
+        self.lines, self.statics, self.count = [], [], 0
+
+    def emit(self, line):
+        self.lines.append(line)
+
+    def name(self):
+        self.count += 1
+        return f"rt_t{self.count}"
+
+    def capture(self, work):
+        """Run work() and hand back the C lines it produced."""
+        outer, self.lines = self.lines, []
+        result = work()
+        inner, self.lines = self.lines, outer
+        return inner, result
+
+    def hold(self, code, kind, spec, bound=U64):
+        """Store a result in a temporary so it happens here and only once."""
+        temp = self.name()
+        self.emit(f"{ctype(kind, spec)} {temp} = {code};")
+        return Value(temp, kind, bound)
+
+    def number(self, code, line, bound):
+        if bound > LIMIT:
+            raise RppError(line, "contract arithmetic is too large for the C backend")
+        return Value(code, "u64", bound)
+
+    def expr(self, node, env, spec):
+        kind, line = node[0], node[1]
+        if kind == "int":
+            code = f"UINT64_C({node[2]})"
+            return Value(f"((rt_num){code})" if spec else code, "u64", node[2])
+        if kind == "bool":
+            return Value("true" if node[2] else "false", "bool")
+        if kind == "var":
+            type_, bound = env[node[2]]
+            code = f"v_{node[2]}"
+            if spec and type_ == "u64":
+                code = f"((rt_num){code})"
+            return Value(code, type_, bound)
+        if kind == "not":
+            return Value(f"(!{self.expr(node[2], env, spec).code})", "bool")
+        if kind == "block":
+            return self.block_value(node, env, spec)
+        if kind == "if":
+            return self.branch(node, env, spec)
+        if kind == "array":
+            return self.array(node, env, spec)
+        if kind == "index":
+            items = self.expr(node[2], env, spec)
+            at = self.expr(node[3], env, spec)
+            read = self.hold(f"rt_at({items.code}, {at.code}, {line})", "u64", spec)
+            return read
+        if kind == "call":
+            return self.call(node, env, spec)
+
+        _, _, op, left, right = node
+        a = self.expr(left, env, spec)
+        if op in ("&&", "||"):
+            result = self.hold(a.code, "bool", spec)
+            self.emit(f"if ({'' if op == '&&' else '!'}{result.code}) {{")
+            b = self.expr(right, env, spec)
+            self.emit(f"{result.code} = {b.code};")
+            self.emit("}")
+            return result
+        b = self.expr(right, env, spec)
+        if op in ("==", "!=", "<", "<=", ">", ">="):
+            return Value(f"({a.code} {op} {b.code})", "bool")
+        if not spec:
+            helper = {"+": "add", "-": "sub", "*": "mul", "/": "div", "%": "mod"}[op]
+            return self.hold(f"rt_{helper}({a.code}, {b.code}, {line})", "u64", spec)
+        if op in ("/", "%"):
+            helper = "floordiv" if op == "/" else "floormod"
+            held = self.hold(f"rt_{helper}({a.code}, {b.code}, {line})", "u64", spec)
+            return self.number(held.code, line, a.bound if op == "/" else b.bound)
+        bound = a.bound * b.bound if op == "*" else a.bound + b.bound
+        return self.number(f"({a.code} {op} {b.code})", line, bound)
+
+    def array(self, node, env, spec):
+        _, line, items = node
+        if not items:
+            return Value("((rt_slice){0, 0})", "[u64]")
+        name = self.name()
+        if all(item[0] == "int" for item in items):
+            body = ", ".join(f"UINT64_C({item[2]})" for item in items)
+            self.statics.append(f"static const uint64_t {name}[] = {{{body}}};")
+        else:
+            values = [self.expr(item, env, spec) for item in items]
+            self.emit(f"uint64_t *{name} = rt_alloc({len(items)});")
+            for i, value in enumerate(values):
+                code = f"rt_fit({value.code}, {line})" if spec else value.code
+                self.emit(f"{name}[{i}] = {code};")
+        return Value(f"((rt_slice){{{name}, {len(items)}}})", "[u64]")
+
+    def call(self, node, env, spec):
+        _, line, name, args = node
+        values = [self.expr(arg, env, spec) for arg in args]
+        if name == "len":
+            code = f"{values[0].code}.len"
+            return Value(f"((rt_num){code})" if spec else code, "u64")
+        callee = self.functions[name]
+        passed = [f"rt_fit({v.code}, {line})" if spec and v.kind == "u64" else v.code
+                  for v in values]
+        return self.hold(f"rpp_{name}({', '.join(passed)})", callee.result[1], spec)
+
+    def block(self, node, env, spec):
+        """Emit a block's statements. Returns its value, if it has one."""
+        env = dict(env)
+        for statement in node[2]:
+            self.statement(statement, env, spec)
+        return None if node[3] is None else self.expr(node[3], env, spec)
+
+    def block_value(self, node, env, spec):
+        temp = self.name()
+
+        def work():
+            value = self.block(node, env, spec)
+            self.emit(f"{temp} = {value.code};")
+            return value
+
+        lines, value = self.capture(work)
+        self.emit(f"{ctype(value.kind, spec)} {temp};")
+        self.lines += ["{", *lines, "}"]
+        return Value(temp, value.kind, value.bound)
+
+    def branch(self, node, env, spec):
+        _, _, cond, then, other = node
+        test = self.expr(cond, env, spec)
+        temp = self.name()
+
+        def work(block):
+            value = self.block(block, env, spec)
+            self.emit(f"{temp} = {value.code};")
+            return value
+
+        first_lines, first = self.capture(lambda: work(then))
+        second_lines, second = self.capture(lambda: work(other))
+        self.emit(f"{ctype(first.kind, spec)} {temp};")
+        self.lines += [f"if ({test.code}) {{", *first_lines, "} else {",
+                       *second_lines, "}"]
+        return Value(temp, first.kind, max(first.bound, second.bound))
+
+    def statement(self, node, env, spec):
+        kind = node[0]
+        if kind == "let":
+            _, _, name, _, expr = node
+            value = self.expr(expr, env, spec)
+            env[name] = (value.kind, value.bound)
+            self.emit(f"{ctype(value.kind, spec)} v_{name} = {value.code};")
+        elif kind == "assign":
+            _, _, name, expr = node
+            value = self.expr(expr, env, spec)
+            self.emit(f"v_{name} = {value.code};")
+        elif kind == "when":
+            _, _, cond, then, other = node
+            test = self.expr(cond, env, spec)
+            self.emit(f"if ({test.code}) {{")
+            self.block(then, env, spec)
+            if other:
+                self.emit("} else {")
+                self.block(other, env, spec)
+            self.emit("}")
+        else:
+            self.loop(node, env)
+
+    def check(self, clause, env, message, line=None):
+        """Test a contract clause and stop if it is false."""
+        self.emit("{")
+        value = self.expr(clause, env, True)
+        self.emit(f"if (!({value.code})) rt_fail({line or clause[1]}, \"{message}\");")
+        self.emit("}")
+
+    def loop(self, node, env):
+        _, line, cond, invariants, decreases, body = node
+
+        def test_invariants():
+            for clause in invariants:
+                self.check(clause, env, "loop invariant failed")
+
+        test_invariants()
+        self.emit("for (;;) {")
+        test = self.expr(cond, env, False)
+        self.emit(f"if (!({test.code})) break;")
+        if decreases:
+            before = self.hold(self.expr(decreases, env, True).code, "u64", True)
+        self.emit("{")
+        self.block(body, env, False)
+        self.emit("}")
+        test_invariants()
+        if decreases:
+            after = self.expr(decreases, env, True)
+            self.emit(f"if (!({before.code} >= 0 && {after.code} < {before.code})) "
+                      f"rt_fail({line}, \"loop measure did not decrease\");")
+        self.emit("}")
+
+    def function(self, fn):
+        env = {name: (kind, U64) for name, kind in fn.params}
+        result_name, result_kind = fn.result
+        self.emit(signature(fn) + " {")
+        for clause in fn.requires:
+            self.check(clause, env, f"requires failed calling {fn.name}")
+        temp = self.name()
+        self.emit(f"{ctype(result_kind, False)} {temp};")
+        self.emit("{")
+        if fn.body:
+            value = self.block(fn.body, env, False)
+            self.emit(f"{temp} = {value.code};")
+        else:    # a C function: test what it returns
+            passed = ", ".join(f"v_{name}" for name, _ in fn.params)
+            self.emit(f"{temp} = {fn.name}({passed});")
+        self.emit("}")
+        self.emit(f"{ctype(result_kind, False)} v_{result_name} = {temp};")
+        after = {**env, result_name: (result_kind, U64)}
+        for clause in fn.ensures:
+            self.check(clause, after, f"{fn.name} broke its promise (ensures)")
+        self.emit(f"return v_{result_name};")
+        self.emit("}")
+
+
+def ctype(kind, spec):
+    if kind == "u64":
+        return "rt_num" if spec else "uint64_t"
+    return "bool" if kind == "bool" else "rt_slice"
+
+
+def signature(fn, name=None):
+    params = ", ".join(f"{ctype(k, False)} v_{n}" for n, k in fn.params) or "void"
+    return f"{ctype(fn.result[1], False)} {name or 'rpp_' + fn.name}({params})"
+
+
+def find_compiler():
+    return os.environ.get("CC") or next(
+        filter(shutil.which, ("clang", "gcc", "cc")), None)
+
+
+def c_main(entry, free_all):
+    kinds = [kind for _, kind in entry.params]
+    if kinds not in ([], ["[u64]"]):
+        return []
+    lines = ["#ifndef RPP_NO_MAIN", "int main(int argc, char **argv) {"]
+    if kinds:
+        lines += [
+            'if (argc != 2) { fprintf(stderr, "usage: %s INPUT\\n", argv[0]); return 2; }',
+            "size_t n = strlen(argv[1]);",
+            "uint64_t *bytes = rt_alloc(n);",
+            "for (size_t i = 0; i < n; i++) bytes[i] = (unsigned char)argv[1][i];",
+            f"{ctype(entry.result[1], False)} r = rpp_main((rt_slice){{bytes, n}});"]
+    else:
+        lines += ["(void)argc; (void)argv;",
+                  f"{ctype(entry.result[1], False)} r = rpp_main();"]
+    kind = entry.result[1]
+    if kind == "u64":
+        lines.append('printf("%" PRIu64 "\\n", r);')
+    elif kind == "bool":
+        lines.append('puts(r ? "True" : "False");')
+    else:
+        lines += ["putchar('[');",
+                  'for (uint64_t i = 0; i < r.len; i++) '
+                  'printf("%s%" PRIu64, i ? ", " : "", r.data[i]);',
+                  'puts("]");']
+    return lines + [f"{free_all}();", "return 0;", "}", "#endif"]
+
+
+def generate(functions, stem):
+    """Return (header, source) text for a program that passed every check."""
+    safe = re.sub(r"\W", "_", stem)
+    guard = "RPP_" + safe.upper() + "_H"
+    free_all = f"{safe}_free_all"
+    header = [f"#ifndef {guard}", f"#define {guard}",
+              "#include <stdbool.h>", "#include <stdint.h>", "",
+              "#ifndef RT_SLICE", "#define RT_SLICE",
+              "typedef struct { const uint64_t *data; uint64_t len; } rt_slice;",
+              "#endif",
+              f"void {free_all}(void);    /* frees every slice R++ allocated */", ""]
+    for fn in functions.values():
+        if fn.body is None:
+            header.append(signature(fn, fn.name) + ";    /* you provide this */")
+        header.append(signature(fn) + ";")
+    header.append("#endif")
+
+    writer = Writer(functions)
+    for fn in functions.values():
+        writer.function(fn)
+    entry = functions.get("main")
+    source = [f'#include "{stem}.h"', RUNTIME.replace("FREE_ALL", free_all),
+              *writer.statics, *writer.lines,
+              *(c_main(entry, free_all) if entry else [])]
+    return "\n".join(header) + "\n", "\n".join(source) + "\n"

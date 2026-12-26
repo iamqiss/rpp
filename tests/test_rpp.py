@@ -1,6 +1,10 @@
+import os
 import random
+import subprocess
+import tempfile
 import unittest
 
+from rpp.cgen import find_compiler, generate
 from rpp.checker import check
 from rpp.interp import call
 from rpp.prover import panic_errors, verify
@@ -176,6 +180,40 @@ class RppTests(unittest.TestCase):
     def test_strings_are_byte_slices(self):
         self.assertEqual(self.run_main(
             'fn main() -> (r: u64) effects {} { let s = "A//"; s[0] + len(s) }'), 68)
+
+    def compiled(self, name, *args):
+        """Build an example as C and run it."""
+        with open(f"examples/{name}.rpp", encoding="utf-8") as handle:
+            functions, errors = load(handle.read())
+        self.assertEqual(errors, [])
+        with tempfile.TemporaryDirectory() as folder:
+            program = os.path.join(folder, name)
+            for suffix, text in zip((".h", ".c"), generate(functions, name)):
+                with open(program + suffix, "w", encoding="utf-8") as out:
+                    out.write(text)
+            subprocess.run([find_compiler(), "-std=c11", "-o", program,
+                            program + ".c"], check=True)
+            return subprocess.run([program, *args], capture_output=True, text=True)
+
+    @unittest.skipUnless(find_compiler(), "no C compiler")
+    def test_compiled_examples(self):
+        for name, args, output in [
+                ("bank", [], "70"), ("slices", [], "60"), ("loops", [], "60"),
+                ("parser", ["2026"], "[1, 2026]"), ("parser", ["12a"], "[0, 0]")]:
+            self.assertEqual(self.compiled(name, *args).stdout.strip(), output, name)
+
+    @unittest.skipUnless(find_compiler(), "no C compiler")
+    def test_compiled_checks_still_stop(self):
+        done = self.compiled("broken_promise")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("line 3: double broke its promise", done.stderr)
+
+    def test_c_backend_refuses_huge_contract_numbers(self):
+        functions, errors = load(
+            "fn f(a: u64) -> (r: u64) ensures { a * a >= r } effects {} { 0 }")
+        self.assertEqual(errors, [])
+        with self.assertRaises(RppError):
+            generate(functions, "f")
 
     def test_proven_programs_never_fail(self):
         """Random programs: whatever is fully proven must run cleanly."""

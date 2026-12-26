@@ -8,7 +8,8 @@
 - [x] 3b. Loops with invariants and termination measures
 - [x] 3c. Unproven checks require the panic effect
 - [ ] 3d. Mutable slices and ownership
-- [ ] 4. Compile to C, so it can be called from C and Rust
+- [x] 4. Compile to C, so it can be called from C
+- [ ] 4b. Call it from Rust
 - [x] 5. A panic-free number parser (its output is tested, not proven)
 - [ ] 6. Self-hosting: rewrite R++ in R++ (needs structs, enums,
       growable memory and compiling to native code)
