@@ -201,7 +201,7 @@ class Prover:
     def function(self, fn):
         self.facts, self.opaque, self.current = [], {}, fn.name
         env = {name: self.symbol(kind) for name, kind in fn.params}
-        if fn.name == "main" and not fn.params:
+        if fn.name == "main":
             # No R++ caller has to prove this one.
             for clause in fn.requires:
                 self.require(clause, env, TRUE, clause[1], "requires of main")

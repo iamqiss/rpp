@@ -159,6 +159,24 @@ class RppTests(unittest.TestCase):
         self.assertTrue(self.proven(source))
         self.assertEqual(self.run_main(source), 60)
 
+    def test_parser(self):
+        with open("examples/parser.rpp", encoding="utf-8") as handle:
+            source = handle.read()
+        self.assertEqual(self.panics(source), [])
+        self.assertTrue(self.proven(source))
+        functions = parse(source)
+        limit = 2**64
+        for text in ["", "0", "007", "2026", "12a", "-1", " 1", str(limit - 1),
+                     str(limit), "9" * 30]:
+            fits = text.isdigit() and int(text) < limit
+            self.assertEqual(
+                call(functions, "main", [tuple(text.encode())]),
+                (1, int(text)) if fits else (0, 0), text)
+
+    def test_strings_are_byte_slices(self):
+        self.assertEqual(self.run_main(
+            'fn main() -> (r: u64) effects {} { let s = "A//"; s[0] + len(s) }'), 68)
+
     def test_proven_programs_never_fail(self):
         """Random programs: whatever is fully proven must run cleanly."""
         rng = random.Random(1)

@@ -9,7 +9,7 @@
 - [x] 3c. Unproven checks require the panic effect
 - [ ] 3d. Mutable slices and ownership
 - [ ] 4. Compile to C, so it can be called from C and Rust
-- [ ] 5. A proven, panic-free parser as the first real demo
+- [x] 5. A panic-free number parser (its output is tested, not proven)
 - [ ] 6. Self-hosting: rewrite R++ in R++ (needs structs, enums,
       growable memory and compiling to native code)
 

@@ -17,6 +17,7 @@ Needs Python 3.8+ and no other packages.
     python -m rpp check examples/slices.rpp
     python -m rpp check examples/loops.rpp
     python -m rpp check examples/panic_free.rpp
+    python -m rpp run examples/parser.rpp 2026
     python -m rpp run examples/bank.rpp
     python -m rpp check examples/sneaky.rpp          # rejected
     python -m rpp run examples/broken_promise.rpp    # fails at run time

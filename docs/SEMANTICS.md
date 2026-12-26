@@ -11,6 +11,7 @@
 
 ## Slices
 - `[u64]` is a read-only sequence. `[1, 2, 3]` makes one.
+- `"abc"` is shorthand for the slice of its UTF-8 bytes. No escapes yet.
 - `len(s)` is its length and `s[i]` reads an element. Reading outside the
   slice stops the program, in code and in contracts alike.
 - Slices cannot be changed or compared, so no ownership rules are needed yet.
@@ -55,6 +56,10 @@
   a nonzero number is never proven, so it needs `panic`.
 - This does not cover running out of stack or memory: deep recursion can
   still crash. It also relies on every `extern` declaration being true.
+
+## Program input
+`run FILE INPUT` passes the bytes of `INPUT` to `main(x: [u64])`. No caller
+proves anything about `main`, so its `requires` is a check like any other.
 
 ## Trusted
 The parser, checker, prover and Python itself. The prover has tests, but no

@@ -10,7 +10,7 @@ class RppError(Exception):
 
 TOKEN = re.compile(r"""
     (?P<skip>[ \t\r]+|//[^\n]*)|(?P<nl>\n)|
-    (?P<int>\d+)|(?P<name>[A-Za-z_]\w*)|
+    (?P<int>\d+)|(?P<name>[A-Za-z_]\w*)|(?P<str>"[^"\\\n]*")|
     (?P<op>->|==|!=|<=|>=|&&|\|\||[-+*/%<>!=(){}\[\],:;])
 """, re.VERBOSE)
 
@@ -215,6 +215,9 @@ class Parser:
 
     def primary(self):
         kind, text, line = self.take()
+        if kind == "str":    # "ab" is shorthand for [97, 98]
+            return ("array", line, [("int", line, byte)
+                                    for byte in text[1:-1].encode("utf-8")])
         if text == "[":
             return ("array", line, self.items("]"))
         if kind == "int":

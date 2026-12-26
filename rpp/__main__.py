@@ -7,10 +7,13 @@ from .syntax import RppError, parse
 
 
 def main(argv):
-    if len(argv) != 2 or argv[0] not in ("check", "run"):
-        print("usage: python -m rpp check|run FILE.rpp")
+    command = argv[0] if argv else None
+    if not (command == "check" and len(argv) == 2
+            or command == "run" and len(argv) in (2, 3)):
+        print("usage: python -m rpp check FILE.rpp")
+        print("       python -m rpp run FILE.rpp [INPUT]")
         return 2
-    command, path = argv
+    path = argv[1]
     try:
         with open(path, encoding="utf-8") as handle:
             functions = parse(handle.read())
@@ -32,10 +35,13 @@ def main(argv):
             print(f"  assumed   {len(foreign)} foreign functions {' '.join(foreign)}")
             return 0
         entry = functions.get("main")
-        if entry is None or entry.params:
-            print("run needs a main function with no parameters")
+        given = argv[2:]
+        wanted = ["[u64]"] if given else []
+        if entry is None or [kind for _, kind in entry.params] != wanted:
+            print("run needs main() without INPUT, or main(x: [u64]) with INPUT")
             return 1
-        result = call(functions, "main", [])
+        args = [tuple(text.encode("utf-8", "surrogateescape")) for text in given]
+        result = call(functions, "main", args)
         print(list(result) if isinstance(result, tuple) else result)
         return 0
     except RecursionError:
