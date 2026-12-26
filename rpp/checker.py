@@ -8,6 +8,9 @@ def check(functions):
     """Return a list of error messages. Empty means the program passed."""
     errors, calls = [], {name: set() for name in functions}
 
+    if "len" in functions:
+        errors.append(f"line {functions['len'].line}: len is built in")
+
     for fn in functions.values():
         try:
             check_function(fn, functions, calls[fn.name])
@@ -53,6 +56,14 @@ def check_function(fn, functions, called):
             for name, value in node[2]:
                 inner[name] = infer(value, inner, in_contract)
             return infer(node[3], inner, in_contract)
+        if kind == "array":
+            for item in node[2]:
+                expect(item, "u64", env, in_contract)
+            return "[u64]"
+        if kind == "index":
+            expect(node[2], "[u64]", env, in_contract)
+            expect(node[3], "u64", env, in_contract)
+            return "u64"
         if kind == "if":
             expect(node[2], "bool", env, in_contract)
             first = infer(node[3], env, in_contract)
@@ -65,13 +76,21 @@ def check_function(fn, functions, called):
                 expect(right, "bool", env, in_contract)
                 return "bool"
             if op in ("==", "!="):
-                expect(right, infer(left, env, in_contract), env, in_contract)
+                kind_of_left = infer(left, env, in_contract)
+                if kind_of_left == "[u64]":
+                    raise RppError(line, "slices cannot be compared")
+                expect(right, kind_of_left, env, in_contract)
                 return "bool"
             expect(left, "u64", env, in_contract)
             expect(right, "u64", env, in_contract)
             return "bool" if op in ("<", "<=", ">", ">=") else "u64"
 
         _, _, name, args = node
+        if name == "len":
+            if len(args) != 1:
+                raise RppError(line, "len takes 1 argument")
+            expect(args[0], "[u64]", env, in_contract)
+            return "u64"
         callee = functions.get(name)
         if callee is None:
             raise RppError(line, f"unknown function {name}")

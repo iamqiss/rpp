@@ -11,7 +11,7 @@ class RppError(Exception):
 TOKEN = re.compile(r"""
     (?P<skip>[ \t\r]+|//[^\n]*)|(?P<nl>\n)|
     (?P<int>\d+)|(?P<name>[A-Za-z_]\w*)|
-    (?P<op>->|==|!=|<=|>=|&&|\|\||[-+*/%<>!=(){},:;])
+    (?P<op>->|==|!=|<=|>=|&&|\|\||[-+*/%<>!=(){}\[\],:;])
 """, re.VERBOSE)
 
 KEYWORDS = {"fn", "extern", "let", "if", "else", "true", "false",
@@ -84,6 +84,10 @@ class Parser:
     def typed_name(self):
         name = self.take(kind="name")[1]
         self.take(":")
+        if self.accept("["):
+            self.take("u64")
+            self.take("]")
+            return name, "[u64]"
         type_tok = self.take(kind="name")
         if type_tok[1] not in ("u64", "bool"):
             raise RppError(type_tok[2], f"unknown type {type_tok[1]}")
@@ -154,10 +158,30 @@ class Parser:
                 break
         return left
 
+    def items(self, closer):
+        found = []
+        while not self.accept(closer):
+            found.append(self.expr())
+            if not self.accept(","):
+                self.take(closer)
+                break
+        return found
+
     def unary(self):
-        kind, text, line = self.take()
-        if text == "!":
+        line = self.peek[2]
+        if self.accept("!"):
             return ("not", line, self.unary())
+        node = self.primary()
+        while self.peek[1] == "[":
+            line = self.take()[2]
+            node = ("index", line, node, self.expr())
+            self.take("]")
+        return node
+
+    def primary(self):
+        kind, text, line = self.take()
+        if text == "[":
+            return ("array", line, self.items("]"))
         if kind == "int":
             if int(text) >= 2**64:
                 raise RppError(line, "number does not fit in u64")
@@ -176,13 +200,7 @@ class Parser:
         if kind == "name":
             if not self.accept("("):
                 return ("var", line, text)
-            args = []
-            while not self.accept(")"):
-                args.append(self.expr())
-                if not self.accept(","):
-                    self.take(")")
-                    break
-            return ("call", line, text, args)
+            return ("call", line, text, self.items(")"))
         raise RppError(line, f"unexpected {text!r}")
 
 

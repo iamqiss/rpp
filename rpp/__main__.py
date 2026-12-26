@@ -33,7 +33,8 @@ def main(argv):
         if entry is None or entry.params:
             print("run needs a main function with no parameters")
             return 1
-        print(call(functions, "main", []))
+        result = call(functions, "main", [])
+        print(list(result) if isinstance(result, tuple) else result)
         return 0
     except RecursionError:
         print("stopped: recursion or nesting too deep for this prototype")

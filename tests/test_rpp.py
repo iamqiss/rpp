@@ -66,6 +66,23 @@ class RppTests(unittest.TestCase):
             self.assertFalse(self.proven(
                 f"fn f(a: u64) -> (r: u64) effects {{}} {{ {body} }}"), body)
 
+    def test_slice_bounds(self):
+        head = "fn f(s: [u64], i: u64) -> (r: u64) effects {} "
+        self.assertTrue(self.proven(
+            head + "{ if i < len(s) { s[i] } else { 0 } }"))
+        self.assertFalse(self.proven(head + "{ s[i] }"))
+        self.assertFalse(self.proven(
+            head + "{ if i <= len(s) { s[i] } else { 0 } }"))
+
+    def test_contract_index_must_be_safe(self):
+        self.assertFalse(self.proven(
+            "fn f(s: [u64]) -> (r: u64) ensures { s[0] == s[0] }"
+            " effects {} { 0 }"))
+
+    def test_out_of_bounds_stops(self):
+        with self.assertRaises(RppError):
+            self.run_main("fn main() -> (r: u64) effects {} { [1, 2][2] }")
+
     def test_proven_programs_never_fail(self):
         """Random programs: whatever is fully proven must run cleanly."""
         rng = random.Random(1)

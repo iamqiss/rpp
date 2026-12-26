@@ -3,7 +3,7 @@
 An experimental systems language inspired by Anthropic's Rattle. This is an
 independent project, not an Anthropic one.
 
-**Status: early prototype.** A tiny core with `u64` and `bool`, effect checking
+**Status: early prototype.** A tiny core with `u64`, `bool`, read-only slices, effect checking
 and a small prover for linear arithmetic. What it cannot prove is checked at run
 time. It does not compile to machine code. The rules are in
 [docs/SEMANTICS.md](docs/SEMANTICS.md).
@@ -14,6 +14,7 @@ Needs Python 3.8+ and no other packages.
 
     python -m rpp check examples/bank.rpp
     python -m rpp check examples/prove.rpp
+    python -m rpp check examples/slices.rpp
     python -m rpp run examples/bank.rpp
     python -m rpp check examples/sneaky.rpp          # rejected
     python -m rpp run examples/broken_promise.rpp    # fails at run time

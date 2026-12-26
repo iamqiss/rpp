@@ -1,11 +1,17 @@
 # Core language semantics (informal)
 
 ## Values and evaluation
-- Types are `u64` and `bool`. Values never change.
+- Types are `u64`, `bool` and `[u64]`. Values never change.
 - Arguments and operands are evaluated left to right. `&&` and `||` skip the
   right side when the left side decides the answer.
 - In code, `+ - *` stop the program if the result leaves the `u64` range.
   `/` and `%` stop it on division by zero.
+
+## Slices
+- `[u64]` is a read-only sequence. `[1, 2, 3]` makes one.
+- `len(s)` is its length and `s[i]` reads an element. Reading outside the
+  slice stops the program, in code and in contracts alike.
+- Slices cannot be changed or compared, so no ownership rules are needed yet.
 
 ## Contracts
 - Arithmetic in `requires` and `ensures` uses mathematical integers, so it
@@ -26,6 +32,10 @@
 - The prover handles linear arithmetic. It does not reason about products of
   two unknowns, `/` or `%`, and it never marks a contract as proven if it
   calls a function or divides by anything but a nonzero number.
+
+## Known gap
+A check that is not proven can stop a function that does not declare `panic`.
+A program is panic-free only when the report shows nothing left to check.
 
 ## Trusted
 The parser, checker, prover and Python itself. The prover has tests, but no

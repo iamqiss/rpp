@@ -5,7 +5,7 @@ cannot settle stays a run-time check. See docs/SEMANTICS.md.
 
 A number is a dict {symbol: coefficient}, with the constant under "".
 A formula is a tuple: ("and", ...), ("or", ...), ("le", n) meaning n <= 0,
-or ("bool", symbol, wanted_value).
+or ("bool", symbol, wanted_value). A slice is a Slice.
 """
 from math import gcd
 
@@ -15,6 +15,11 @@ TRUE, FALSE = ("and",), ("or",)
 
 class GiveUp(Exception):
     pass
+
+
+class Slice:
+    def __init__(self, name, length, items=None):
+        self.name, self.length, self.items = name, length, items
 
 
 def num(value):
@@ -119,7 +124,7 @@ def may_trap(node):
         return any(may_trap(n) for n in node)
     if not isinstance(node, tuple):
         return False
-    if node[0] == "call":
+    if node[0] == "array" or (node[0] == "call" and node[2] != "len"):
         return True
     if node[0] == "binary" and node[2] in ("/", "%"):
         right = node[4]
@@ -133,12 +138,15 @@ class Prover:
         self.functions = functions
         self.results = []    # (proven, line, description)
         self.facts, self.count, self.opaque = [], 0, {}
+        self.traps = []      # bounds a contract needs in order not to fail
 
     def symbol(self, kind):
         self.count += 1
         name = f"s{self.count}"
         if kind == "bool":
             return ("bool", name, True)
+        if kind == "[u64]":
+            return Slice(name, self.symbol("u64"))
         value = {name: 1}
         self.facts += [le(num(0), value), le(value, num(MAX))]
         return value
@@ -154,18 +162,39 @@ class Prover:
         proven = not trap and prove(self.facts + [path], goal)
         self.results.append((proven, line, what))
 
+    def element(self, items, at):
+        """One symbol per (slice, index), so equal reads are equal."""
+        if items.items is not None and set(at) <= {""}:
+            if 0 <= at.get("", 0) < len(items.items):
+                return items.items[at.get("", 0)]
+        value = self.unknown("at", items.name, frozenset(at.items()))
+        self.facts += [le(num(0), value), le(value, num(MAX))]
+        return value
+
+    def clause(self, node, env, path):
+        """A contract's truth, plus the bounds needed to evaluate it."""
+        self.traps = []
+        truth = self.value(node, env, path, True)
+        return ("and", truth, *self.traps)
+
+    def assume(self, node, env, path):
+        self.facts.append(("or", neg(path), self.clause(node, env, path)))
+
+    def require(self, node, env, path, line, what):
+        goal = self.clause(node, env, path)
+        self.oblige(goal, path, line, what, may_trap(node))
+
     def function(self, fn):
-        self.facts = []
+        self.facts, self.opaque = [], {}
         env = {name: self.symbol(kind) for name, kind in fn.params}
         for clause in fn.requires:
-            self.facts.append(self.value(clause, env, TRUE, True))
+            self.assume(clause, env, TRUE)
         if fn.body is None:
             return
         result = self.value(fn.body, env, TRUE, False)
         after = {**env, fn.result[0]: result}
         for clause in fn.ensures:
-            self.oblige(self.value(clause, after, TRUE, True), TRUE, clause[1],
-                        f"ensures of {fn.name}", may_trap(clause))
+            self.require(clause, after, TRUE, clause[1], f"ensures of {fn.name}")
 
     def value(self, node, env, path, spec):
         """Symbolic value of an expression. spec=True inside contracts."""
@@ -183,12 +212,32 @@ class Prover:
             for name, expr in node[2]:
                 inner[name] = self.value(expr, inner, path, spec)
             return self.value(node[3], inner, path, spec)
+        if kind == "array":
+            items = [self.value(e, env, path, spec) for e in node[2]]
+            self.count += 1
+            return Slice(f"s{self.count}", num(len(items)), items)
+        if kind == "index":
+            items = self.value(node[2], env, path, spec)
+            at = self.value(node[3], env, path, spec)
+            inside = ("and", le(num(0), at), lt(at, items.length))
+            if spec:
+                self.traps.append(("or", neg(path), inside))
+            else:
+                self.oblige(inside, path, line, "index out of bounds")
+            return self.element(items, at)
+        if kind == "call" and node[2] == "len":
+            return self.value(node[3][0], env, path, spec).length
         if kind == "if":
             cond = self.value(node[2], env, path, spec)
             a = self.value(node[3], env, ("and", path, cond), spec)
             b = self.value(node[4], env, ("and", path, neg(cond)), spec)
             if isinstance(a, tuple):
                 return ("or", ("and", cond, a), ("and", neg(cond), b))
+            if isinstance(a, Slice):
+                out = self.symbol("[u64]")
+                self.facts += [("or", neg(cond), eq(out.length, a.length)),
+                               ("or", cond, eq(out.length, b.length))]
+                return out
             out = self.unknown("if", self.count)
             self.facts += [("or", neg(cond), eq(out, a)),
                            ("or", cond, eq(out, b))]
@@ -201,14 +250,12 @@ class Prover:
                 return self.symbol(callee.result[1])
             inner = {p: v for (p, _), v in zip(callee.params, values)}
             for clause in callee.requires:
-                self.oblige(self.value(clause, inner, path, True), path, line,
-                            f"requires of {name}", may_trap(clause))
+                self.require(clause, inner, path, line, f"requires of {name}")
             out = self.symbol(callee.result[1])
             after = {**inner, callee.result[0]: out}
             for clause in callee.ensures:
                 # Callers may rely on this only on paths that made the call.
-                self.facts.append(
-                    ("or", neg(path), self.value(clause, after, path, True)))
+                self.assume(clause, after, path)
             return out
 
         _, _, op, left, right = node

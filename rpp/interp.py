@@ -41,12 +41,25 @@ def evaluate(functions, node, env, spec=False):
         for name, value in node[2]:
             inner[name] = evaluate(functions, value, inner, spec)
         return evaluate(functions, node[3], inner, spec)
+    if kind == "array":
+        items = tuple(evaluate(functions, e, env, spec) for e in node[2])
+        if any(not 0 <= item < 2**64 for item in items):
+            raise RppError(line, "array element is outside u64")
+        return items
+    if kind == "index":
+        items = evaluate(functions, node[2], env, spec)
+        at = evaluate(functions, node[3], env, spec)
+        if not 0 <= at < len(items):
+            raise RppError(line, f"index {at} out of bounds, length {len(items)}")
+        return items[at]
+    if kind == "call" and node[2] == "len":
+        return len(evaluate(functions, node[3][0], env, spec))
     if kind == "if":
         branch = node[3] if evaluate(functions, node[2], env, spec) else node[4]
         return evaluate(functions, branch, env, spec)
     if kind == "call":
         args = [evaluate(functions, a, env, spec) for a in node[3]]
-        if any(not 0 <= a < 2**64 for a in args):
+        if any(isinstance(a, int) and not 0 <= a < 2**64 for a in args):
             raise RppError(line, f"argument to {node[2]} is outside u64")
         return call(functions, node[2], args)
     _, _, op, left, right = node

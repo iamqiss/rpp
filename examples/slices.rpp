@@ -1,0 +1,24 @@
+// Every index here is proven to be in bounds.
+fn first_or(s: [u64], fallback: u64) -> (x: u64)
+    effects {}
+{
+    if len(s) == 0 { fallback } else { s[0] }
+}
+
+// No loops yet, so walking a slice uses recursion.
+fn sum_from(s: [u64], i: u64) -> (total: u64)
+    requires { i <= len(s) }
+    effects { diverge }
+{
+    if i == len(s) {
+        0
+    } else {
+        s[i] + sum_from(s, i + 1)
+    }
+}
+
+fn main() -> (total: u64)
+    effects { diverge }
+{
+    sum_from([10, 20, 30], 0)
+}
