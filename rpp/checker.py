@@ -10,7 +10,7 @@ def has_statements(node):
         return any(has_statements(n) for n in node)
     if not isinstance(node, tuple):
         return False
-    return node[0] in ("while", "when", "assign") or any(map(has_statements, node))
+    return node[0] in ("while", "when", "cases", "assign") or any(map(has_statements, node))
 
 
 def check(functions):
@@ -47,8 +47,8 @@ def check_function(fn, functions, called):
     if len(names) != len(set(names)):
         raise RppError(fn.line, "parameter and result names must be different")
     for name in names:
-        if name in functions.structs:
-            raise RppError(fn.line, f"{name} is a struct, so it cannot name a value")
+        if name in functions.types:
+            raise RppError(fn.line, f"{name} is a type, so it cannot name a value")
 
     def infer(node, env, in_contract):
         kind, line = node[0], node[1]
@@ -81,6 +81,23 @@ def check_function(fn, functions, called):
             if node[3] not in fields:
                 raise RppError(line, f"{base} has no field {node[3]}")
             return fields[node[3]]
+        if kind == "variant":
+            _, _, enum, variant, payload = node
+            variants = dict(functions.enums[enum])
+            if variant not in variants:
+                raise RppError(line, f"{enum} has no variant {variant}")
+            if (payload is None) != (variants[variant] is None):
+                raise RppError(line, f"wrong number of values for {enum}::{variant}")
+            if payload is not None:
+                expect(payload, variants[variant], env, in_contract)
+            return enum
+        if kind == "match":
+            kinds = [block(body, inner, set(), in_contract)
+                     for inner, body in arms(node, env, in_contract)]
+            if not kinds or None in kinds or len(set(kinds)) != 1:
+                raise RppError(line, "every arm of this match needs a value "
+                                     "of the same type")
+            return kinds[0]
         if kind == "array":
             for item in node[2]:
                 expect(item, "u64", env, in_contract)
@@ -106,8 +123,8 @@ def check_function(fn, functions, called):
                 return "bool"
             if op in ("==", "!="):
                 kind_of_left = infer(left, env, in_contract)
-                if kind_of_left == "[u64]" or kind_of_left in functions.structs:
-                    raise RppError(line, "slices and structs cannot be compared")
+                if kind_of_left == "[u64]" or kind_of_left in functions.types:
+                    raise RppError(line, "only numbers and bools can be compared")
                 expect(right, kind_of_left, env, in_contract)
                 return "bool"
             expect(left, "u64", env, in_contract)
@@ -141,6 +158,37 @@ def check_function(fn, functions, called):
         if got != wanted:
             raise RppError(node[1], f"expected {wanted}, found {got or 'no value'}")
 
+    def arms(node, env, in_contract):
+        """Check the patterns. Returns (names in scope, body) for each arm."""
+        subject = infer(node[2], env, in_contract)
+        if subject not in functions.enums:
+            raise RppError(node[1], f"match needs an enum, found {subject}")
+        variants = dict(functions.enums[subject])
+        seen, found = set(), []
+        for _, line, enum, variant, binding, body in node[3]:
+            if "_" in seen:
+                raise RppError(line, "_ must be the last arm")
+            inner = dict(env)
+            if enum is None:
+                seen.add("_")
+            else:
+                if enum != subject or variant not in variants:
+                    raise RppError(line, f"{subject} has no variant {enum}::{variant}")
+                if variant in seen:
+                    raise RppError(line, f"{enum}::{variant} is covered twice")
+                seen.add(variant)
+                if (binding is None) != (variants[variant] is None):
+                    raise RppError(line, f"wrong number of names for {enum}::{variant}")
+                if binding not in (None, "_"):
+                    if binding in env or binding in functions.types:
+                        raise RppError(line, f"{binding} is already declared")
+                    inner[binding] = variants[variant]
+            found.append((inner, body))
+        missing = [v for v in variants if v not in seen]
+        if missing and "_" not in seen:
+            raise RppError(node[1], f"match does not cover {subject}::{missing[0]}")
+        return found
+
     def block(node, env, mutable, in_contract):
         env, mutable = dict(env), set(mutable)
         for statement in node[2]:
@@ -153,8 +201,8 @@ def check_function(fn, functions, called):
             raise RppError(line, "contracts can only use a plain let")
         if kind == "let":
             _, _, name, is_mutable, value = node
-            if name in functions.structs:
-                raise RppError(line, f"{name} is a struct, so it cannot name a value")
+            if name in functions.types:
+                raise RppError(line, f"{name} is a type, so it cannot name a value")
             if name in env:
                 raise RppError(line, f"{name} is already declared")
             env[name] = infer(value, env, in_contract)
@@ -163,7 +211,8 @@ def check_function(fn, functions, called):
         elif kind == "assign":
             _, _, name, value = node
             if name not in mutable:
-                raise RppError(line, f"{name} is not a mutable variable here")
+                raise RppError(line, f"{name} is not a mutable variable here (an if "
+                                     "or match with a value cannot change outer ones)")
             expect(value, env[name], env, in_contract)
         elif kind == "when":
             _, _, cond, then, other = node
@@ -171,6 +220,9 @@ def check_function(fn, functions, called):
             for branch in (then, other):
                 if branch:
                     block(branch, env, mutable, in_contract)
+        elif kind == "cases":
+            for inner, body in arms(node, env, in_contract):
+                block(body, inner, mutable, in_contract)
         else:
             _, _, cond, invariants, decreases, body = node
             if has_statements(cond):

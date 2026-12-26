@@ -12,7 +12,7 @@
 - [ ] 4b. Call it from Rust
 - [x] 5. A panic-free number parser (its output is tested, not proven)
 - [x] 6a. Structs
-- [ ] 6b. Enums and `match`
+- [x] 6b. Enums and `match`
 - [ ] 6c. Growable memory
 - [ ] 6d. The lexer, written in R++
 - [ ] 6. Self-hosting: rewrite R++ in R++ (needs the steps above)

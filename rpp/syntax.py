@@ -11,23 +11,41 @@ class RppError(Exception):
 TOKEN = re.compile(r"""
     (?P<skip>[ \t\r]+|//[^\n]*)|(?P<nl>\n)|
     (?P<int>\d+)|(?P<name>[A-Za-z_]\w*)|(?P<str>"[^"\\\n]*")|
-    (?P<op>->|==|!=|<=|>=|&&|\|\||[-+*/%<>!=(){}\[\],.:;])
+    (?P<op>->|=>|==|!=|<=|>=|&&|\|\||::|[-+*/%<>!=(){}\[\],.:;])
 """, re.VERBOSE)
 
 KEYWORDS = {"fn", "extern", "let", "if", "else", "true", "false",
             "requires", "ensures", "effects",
-            "mut", "while", "invariant", "decreases", "struct"}
+            "mut", "while", "invariant", "decreases", "struct",
+            "enum", "match"}
 
 LEVELS = [["||"], ["&&"], ["==", "!=", "<", "<=", ">", ">="],
           ["+", "-"], ["*", "/", "%"]]
 
 
 class Program(dict):
-    """Functions by name. Also carries the declared structs."""
+    """Functions by name. Also carries the declared types."""
 
-    def __init__(self, structs):
+    def __init__(self):
         super().__init__()
-        self.structs = structs    # name -> [(field, type)]
+        self.structs = {}    # name -> [(field, type)]
+        self.enums = {}      # name -> [(variant, payload type or None)]
+        self.order = []      # type names as declared
+
+    @property
+    def types(self):
+        return self.structs.keys() | self.enums.keys()
+
+
+def statement_form(node):
+    """The statement for an if or match that produces no value, else None."""
+    if node[0] == "if":
+        _, line, cond, then, other = node
+        if then[3] is None and (other is None or other[3] is None):
+            return ("when", line, cond, then, other)
+    if node[0] == "match" and all(arm[5][3] is None for arm in node[3]):
+        return ("cases", *node[1:])
+    return None
 
 
 @dataclass
@@ -63,11 +81,13 @@ def lex(source):
 class Parser:
     def __init__(self, source):
         self.tokens, self.i = lex(source), 0
-        self.structs = {}
-        # Knowing every struct name up front tells "Name {" apart from "if x {".
-        self.struct_names = {
-            name[1] for word, name in zip(self.tokens, self.tokens[1:])
-            if word[1] == "struct" and name[0] == "name"}
+        self.declared = Program()
+        # Knowing every type name up front tells "Name {" apart from "if x {".
+        names = [(word[1], name[1])
+                 for word, name in zip(self.tokens, self.tokens[1:])
+                 if word[1] in ("struct", "enum") and name[0] == "name"]
+        self.struct_names = {name for word, name in names if word == "struct"}
+        self.enum_names = {name for word, name in names if word == "enum"}
 
     @property
     def peek(self):
@@ -87,10 +107,13 @@ class Parser:
         return False
 
     def program(self):
-        functions = Program(self.structs)
+        functions = self.declared
         while self.peek[0] != "eof":
             if self.accept("struct"):
                 self.struct()
+                continue
+            if self.accept("enum"):
+                self.enum()
                 continue
             fn = self.function()
             if fn.name in functions:
@@ -98,37 +121,71 @@ class Parser:
             functions[fn.name] = fn
         return functions
 
-    def struct(self):
-        kind, name, line = self.take(kind="name")
-        if name in self.structs or name in ("u64", "bool", "len"):
-            raise RppError(line, f"{name} cannot be declared as a struct")
+    def type_name(self):
+        if self.accept("["):
+            self.take("u64")
+            self.take("]")
+            return "[u64]"
+        _, name, line = self.take(kind="name")
+        if name not in {"u64", "bool"} | self.struct_names | self.enum_names:
+            raise RppError(line, f"unknown type {name}")
+        return name
+
+    def typed_name(self):
+        name = self.take(kind="name")[1]
+        self.take(":")
+        return name, self.type_name()
+
+    def new_type(self):
+        _, name, line = self.take(kind="name")
+        if name in self.declared.types or name in ("u64", "bool", "len", "_"):
+            raise RppError(line, f"{name} cannot be declared as a type")
         self.take("{")
+        return name, line
+
+    def member_type(self, type_, owner, line):
+        """Types cannot contain themselves, so members must be older."""
+        used = self.struct_names | self.enum_names
+        if type_ in used and type_ not in self.declared.types:
+            raise RppError(line, f"declare {type_} before using it in {owner}")
+
+    def struct(self):
+        name, line = self.new_type()
         fields = []
         while not self.accept("}"):
             field, type_ = self.typed_name()
             if field in dict(fields):
                 raise RppError(line, f"{name} has two fields called {field}")
-            if type_ in self.struct_names and type_ not in self.structs:
-                raise RppError(line, f"declare {type_} before using it in {name}")
+            self.member_type(type_, name, line)
             fields.append((field, type_))
             if not self.accept(","):
                 self.take("}")
                 break
         if not fields:
             raise RppError(line, f"{name} needs at least one field")
-        self.structs[name] = fields
+        self.declared.structs[name] = fields
+        self.declared.order.append(name)
 
-    def typed_name(self):
-        name = self.take(kind="name")[1]
-        self.take(":")
-        if self.accept("["):
-            self.take("u64")
-            self.take("]")
-            return name, "[u64]"
-        type_tok = self.take(kind="name")
-        if type_tok[1] not in {"u64", "bool"} | self.struct_names:
-            raise RppError(type_tok[2], f"unknown type {type_tok[1]}")
-        return name, type_tok[1]
+    def enum(self):
+        name, line = self.new_type()
+        variants = []
+        while not self.accept("}"):
+            variant = self.take(kind="name")[1]
+            if variant in dict(variants):
+                raise RppError(line, f"{name} has two variants called {variant}")
+            payload = None
+            if self.accept("("):
+                payload = self.type_name()
+                self.member_type(payload, name, line)
+                self.take(")")
+            variants.append((variant, payload))
+            if not self.accept(","):
+                self.take("}")
+                break
+        if not variants:
+            raise RppError(line, f"{name} needs at least one variant")
+        self.declared.enums[name] = variants
+        self.declared.order.append(name)
 
     def function(self):
         extern = self.accept("extern")
@@ -190,12 +247,11 @@ class Parser:
                 statements.append(("assign", at, text, self.expr()))
                 self.take(";")
             else:
-                if text == "if":
-                    # An if whose blocks have no value is a statement.
+                if text in ("if", "match"):
                     start = self.i
-                    _, _, cond, then, other = self.primary()
-                    if then[3] is None and (other is None or other[3] is None):
-                        statements.append(("when", at, cond, then, other))
+                    statement = statement_form(self.primary())
+                    if statement:
+                        statements.append(statement)
                         continue
                     self.i = start
                 value = self.expr()
@@ -254,6 +310,27 @@ class Parser:
                 node = ("field", line, node, self.take(kind="name")[1])
         return node
 
+    def arm(self):
+        """A match arm: pattern => expression or block."""
+        _, enum, line = self.take(kind="name")
+        variant = binding = None
+        if enum == "_":
+            enum = None
+        else:
+            self.take("::")
+            variant = self.take(kind="name")[1]
+            if self.accept("("):
+                binding = self.take(kind="name")[1]
+                self.take(")")
+        self.take("=>")
+        if self.peek[1] == "{":
+            body = self.block()
+        else:
+            body = ("block", line, [], self.expr())
+            if self.peek[1] == "=":
+                raise RppError(line, "put an assignment in braces")
+        return ("arm", line, enum, variant, binding, body)
+
     def field_value(self):
         _, field, line = self.take(kind="name")
         self.take(":")
@@ -279,9 +356,33 @@ class Parser:
         if text == "if":
             cond = self.expr()
             then = self.block()
-            other = self.block() if self.accept("else") else None
+            other = None
+            if self.accept("else"):
+                if self.peek[1] == "if":    # else if
+                    at = self.peek[2]
+                    nested = self.primary()
+                    statement = statement_form(nested)
+                    other = ("block", at, [statement] if statement else [],
+                             None if statement else nested)
+                else:
+                    other = self.block()
             return ("if", line, cond, then, other)
+        if text == "match":
+            subject = self.expr()
+            self.take("{")
+            arms = []
+            while not self.accept("}"):
+                arms.append(self.arm())
+                self.accept(",")
+            return ("match", line, subject, arms)
         if kind == "name":
+            if text in self.enum_names and self.accept("::"):
+                variant = self.take(kind="name")[1]
+                payload = None
+                if self.accept("("):
+                    payload = self.expr()
+                    self.take(")")
+                return ("variant", line, text, variant, payload)
             if text in self.struct_names and self.accept("{"):
                 inits = []
                 while not self.accept("}"):

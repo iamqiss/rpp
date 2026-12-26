@@ -5,7 +5,7 @@ cannot settle stays a run-time check. See docs/SEMANTICS.md.
 
 A number is a dict {symbol: coefficient}, with the constant under "".
 A formula is a tuple: ("and", ...), ("or", ...), ("le", n) meaning n <= 0,
-or ("bool", symbol, wanted_value). A slice is a Slice and a struct a Record.
+or ("bool", symbol, wanted_value). A slice is a Slice, a struct a Record and an enum a Sum.
 """
 from math import gcd
 
@@ -20,6 +20,11 @@ class GiveUp(Exception):
 class Record:
     def __init__(self, name, fields):
         self.name, self.fields = name, fields
+
+
+class Sum:
+    def __init__(self, name, tag, payloads):
+        self.name, self.tag, self.payloads = name, tag, payloads
 
 
 class Slice:
@@ -63,7 +68,7 @@ def neg(f):
 def infeasible(constraints):
     """True if the constraints (each n <= 0) cannot all hold."""
     while True:
-        unique = {}
+        tight = {}    # coefficients -> the strongest constraint having them
         for c in constraints:
             divisor = gcd(*(v for k, v in c.items() if k))
             if not divisor:
@@ -71,14 +76,37 @@ def infeasible(constraints):
                     return True
                 continue
             # Dividing and rounding up is valid because symbols are integers.
-            c = add({k: v // divisor for k, v in c.items() if k},
-                    num(-(-c.get("", 0) // divisor)))
-            unique[frozenset(c.items())] = c
-        constraints = list(unique.values())
+            if divisor > 1:
+                c = add({k: v // divisor for k, v in c.items() if k},
+                        num(-(-c.get("", 0) // divisor)))
+            key = frozenset(item for item in c.items() if item[0])
+            if key not in tight or c.get("", 0) > tight[key].get("", 0):
+                tight[key] = c
+        constraints = list(tight.values())
         if not constraints:
             return False
         if len(constraints) > 500:
             raise GiveUp
+
+        # Two opposite constraints can contradict, or pin down an equality
+        # that removes a symbol far more cheaply than elimination does.
+        equality = None
+        for key, c in tight.items():
+            other = tight.get(frozenset((k, -v) for k, v in key))
+            if other is None:
+                continue
+            gap = c.get("", 0) + other.get("", 0)
+            if gap > 0:
+                return True
+            unit = next((k for k, v in key if v in (1, -1)), None)
+            if gap == 0 and unit is not None:
+                equality = c, unit
+                break
+        if equality:
+            c, var = equality
+            constraints = [add(d, c, -d[var] * c[var]) if var in d else d
+                           for d in constraints]
+            continue
 
         def cost(var):
             signs = [c[var] > 0 for c in constraints if var in c]
@@ -92,12 +120,44 @@ def infeasible(constraints):
                         for u in upper for l in lower]
 
 
-def prove(facts, goal):
-    """True only if the facts imply the goal."""
-    budget = [2000]
+def connected(constraints, seeds):
+    """The constraints linked to the seed symbols, directly or not."""
+    wanted, found, rest = set(seeds) - {""}, [], constraints
+    while True:
+        near = [c for c in rest if not wanted.isdisjoint(c)]
+        if not near:
+            return found
+        rest = [c for c in rest if wanted.isdisjoint(c)]
+        found += near
+        wanted = wanted.union(*near) - {""}
 
-    def contradiction(todo, linear, bools):
-        choices = []
+
+def simplify(f):
+    """Flatten and/or and settle atoms that mention no symbol."""
+    if f[0] == "le" and not any(f[1]):
+        return TRUE if f[1].get("", 0) <= 0 else FALSE
+    if f[0] not in ("and", "or"):
+        return f
+    parts, settles = [], FALSE if f[0] == "and" else TRUE
+    for part in f[1:]:
+        part = simplify(part)
+        if part == settles:
+            return settles
+        parts.extend(part[1:] if part[0] == f[0] else [part])
+    return parts[0] if len(parts) == 1 else (f[0], *parts)
+
+
+def symbols(f):
+    if f[0] == "le":
+        return {name for name in f[1] if name}
+    if f[0] == "bool":
+        return {f[1]}
+    return set().union(*map(symbols, f[1:]))
+
+
+def refute(formulas, budget):
+    """True if the formulas cannot all hold at once."""
+    def add(todo, linear, bools, choices):
         while todo:
             f = todo.pop()
             if f[0] == "and":
@@ -106,23 +166,76 @@ def prove(facts, goal):
                 linear.append(f[1])
             elif f[0] == "bool":
                 if bools.setdefault(f[1], f[2]) != f[2]:
-                    return True
+                    return False
             else:
                 choices.append(f)
-        if infeasible(linear):    # also prunes dead branches early
-            return True
-        if not choices:
+        return True
+
+    def possible(option, linear, bools):
+        more, known = list(linear), dict(bools)
+        if not add([option], more, known, []):
+            return False
+        new = more[len(linear):]
+        # The old constraints are consistent, so only linked ones matter.
+        return not new or not infeasible(
+            new + connected(linear, set().union(*new)))
+
+    def search(todo, linear, bools, choices):
+        if not add(todo, linear, bools, choices) or infeasible(linear):
+            return True    # this branch is impossible
+        # Settle every choice that has only one way left, before guessing.
+        open_choices = []
+        for i, choice in enumerate(choices):
+            options = [o for o in choice[1:] if possible(o, linear, bools)]
+            if not options:
+                return True
+            if len(options) == 1:
+                return search([options[0]], linear, bools,
+                              open_choices + choices[i + 1:])
+            open_choices.append(("or", *options))
+        if not open_choices:
             return False
         budget[0] -= 1
         if budget[0] < 0:
             raise GiveUp
-        return all(contradiction(choices[1:] + [option], list(linear), dict(bools))
-                   for option in choices[0][1:])
+        first = min(range(len(open_choices)), key=lambda i: len(open_choices[i]))
+        choice = open_choices.pop(first)
+        return all(search([o], list(linear), dict(bools), list(open_choices))
+                   for o in choice[1:])
 
     try:
-        return contradiction(facts + [neg(goal)], [], {})
+        return search(list(formulas), [], {}, [])
     except GiveUp:
         return False
+
+
+def prove(facts, goal, path=TRUE):
+    """True only if the facts imply the goal.
+
+    Using fewer facts is always sound, so start with those that share a symbol
+    with the question and widen the circle only when that is not enough.
+    """
+    path, goal = simplify(path), simplify(goal)
+    if path == FALSE or goal == TRUE:
+        return True
+    question = [path, simplify(neg(goal))]
+    pool = []
+    for fact in map(simplify, facts):
+        pool.extend(fact[1:] if fact[0] == "and" else [fact])
+    if FALSE in pool:
+        return True
+    wanted = symbols(question[0]) | symbols(question[1])
+    used = []
+    while True:
+        near = [f for f in pool if symbols(f) & wanted]
+        if len(near) == len(used) and used:
+            return False
+        used = near
+        if refute(question + used, [300 if len(used) < len(pool) else 2000]):
+            return True
+        if not used:
+            return False
+        wanted = wanted.union(*map(symbols, used))
 
 
 def may_trap(node):
@@ -131,7 +244,7 @@ def may_trap(node):
         return any(may_trap(n) for n in node)
     if not isinstance(node, tuple):
         return False
-    if node[0] in ("array", "struct") or (node[0] == "call" and node[2] != "len"):
+    if node[0] in ("array", "struct", "variant") or (node[0] == "call" and node[2] != "len"):
         return True
     if node[0] == "binary" and node[2] in ("/", "%"):
         right = node[4]
@@ -160,6 +273,11 @@ class Prover:
         self.traps = []      # bounds a contract needs in order not to fail
 
     def symbol(self, kind):
+        if kind in self.functions.enums:
+            variants = self.functions.enums[kind]
+            tag = self.symbol("u64")
+            self.facts.append(le(tag, num(len(variants) - 1)))
+            return Sum(kind, tag, {v: self.symbol(t) for v, t in variants if t})
         if kind in self.functions.structs:
             return Record(kind, {field: self.symbol(type_)
                                  for field, type_ in self.functions.structs[kind]})
@@ -181,7 +299,7 @@ class Prover:
         return self.opaque[key]
 
     def oblige(self, goal, path, line, what, trap=False):
-        proven = not trap and prove(self.facts + [path], goal)
+        proven = not trap and prove(self.facts, goal, path)
         self.results.append((proven, line, what, self.current))
 
     def element(self, items, at):
@@ -222,13 +340,38 @@ class Prover:
         for clause in fn.ensures:
             self.require(clause, after, TRUE, clause[1], f"ensures of {fn.name}")
 
+    def merge(self, cond, a, b):
+        """choose, without new symbols when both sides are already the same."""
+        return a if a == b else self.choose(cond, a, b)
+
+    def arms(self, node, env, path, spec):
+        """Run every match arm. Returns (condition, names, value) for each."""
+        subject = self.value(node[2], env, path, spec)
+        order = [v for v, _ in self.functions.enums[subject.name]]
+        listed, found = [], []
+        for _, _, enum, variant, binding, body in node[3]:
+            if enum is None:
+                cond = ("and", *(neg(eq(subject.tag, num(order.index(v))))
+                                 for v in listed))
+            else:
+                cond = eq(subject.tag, num(order.index(variant)))
+                listed.append(variant)
+            inner = dict(env)
+            if binding not in (None, "_"):
+                inner[binding] = subject.payloads[variant]
+            result = self.value(body, inner, ("and", path, cond), spec)
+            found.append((cond, inner, result))
+        return found
+
     def choose(self, cond, a, b):
         """The value that is a when cond holds and b when it does not."""
         if isinstance(a, Record):
-            return Record(a.name, {
-                f: a.fields[f] if a.fields[f] is b.fields[f]
-                else self.choose(cond, a.fields[f], b.fields[f])
-                for f in a.fields})
+            return Record(a.name, {f: self.merge(cond, a.fields[f], b.fields[f])
+                                   for f in a.fields})
+        if isinstance(a, Sum):
+            return Sum(a.name, self.merge(cond, a.tag, b.tag),
+                       {v: self.merge(cond, a.payloads[v], b.payloads[v])
+                        for v in a.payloads})
         if isinstance(a, tuple):
             return ("or", ("and", cond, a), ("and", neg(cond), b))
         if isinstance(a, Slice):
@@ -246,7 +389,7 @@ class Prover:
         out = dict(env)
         for name in sorted(names & env.keys()):
             old = env[name]
-            out[name] = self.symbol(old.name if isinstance(old, Record) else
+            out[name] = self.symbol(old.name if isinstance(old, (Record, Sum)) else
                                     "[u64]" if isinstance(old, Slice) else
                                     "bool" if isinstance(old, tuple) else "u64")
         return out
@@ -265,8 +408,14 @@ class Prover:
             if other:
                 self.value(other, b, ("and", path, neg(cond)), spec)
             for name in env:
-                env[name] = (a[name] if a[name] is b[name]
-                             else self.choose(cond, a[name], b[name]))
+                env[name] = self.merge(cond, a[name], b[name])
+        elif kind == "cases":
+            found = self.arms(node, env, path, spec)
+            for name in env:
+                value = found[-1][1][name]
+                for cond, inner, _ in reversed(found[:-1]):
+                    value = self.merge(cond, inner[name], value)
+                env[name] = value
         else:
             self.loop(node, env, path)
 
@@ -291,7 +440,7 @@ class Prover:
         if decreases:
             start, safe = self.measure(decreases, head, inside)
             # Reading the measure happens now, so later facts must not help.
-            readable = prove(self.facts + [inside], safe)
+            readable = prove(self.facts, safe, inside)
         end = dict(head)
         self.value(body, end, inside, False)
         for clause in invariants:
@@ -330,6 +479,19 @@ class Prover:
             for name in env:
                 env[name] = inner[name]
             return out
+        if kind == "match":
+            found = self.arms(node, env, path, spec)
+            value = found[-1][2]
+            for cond, _, result in reversed(found[:-1]):
+                value = self.merge(cond, result, value)
+            return value
+        if kind == "variant":
+            _, _, enum, chosen, payload = node
+            variants = self.functions.enums[enum]
+            given = None if payload is None else self.value(payload, env, path, spec)
+            return Sum(enum, num([v for v, _ in variants].index(chosen)), {
+                v: given if v == chosen else self.symbol(t)
+                for v, t in variants if t})
         if kind == "struct":
             return Record(node[2], {
                 field: self.value(value, env, path, spec)

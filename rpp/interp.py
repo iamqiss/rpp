@@ -19,12 +19,22 @@ class Struct:
     fields: dict    # in declaration order
 
 
+@dataclass
+class Variant:
+    enum: str
+    name: str
+    payload: object = None
+
+
 def show(value):
     """A value written the way R++ source would write it."""
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, tuple):
         return f"[{', '.join(map(show, value))}]"
+    if isinstance(value, Variant):
+        inside = "" if value.payload is None else f"({show(value.payload)})"
+        return f"{value.enum}::{value.name}{inside}"
     if isinstance(value, Struct):
         inside = ", ".join(f"{k}: {show(v)}" for k, v in value.fields.items())
         return f"{value.name} {{ {inside} }}"
@@ -47,6 +57,20 @@ def call(functions, name, args):
     return result
 
 
+def match(functions, node, env, spec):
+    subject = evaluate(functions, node[2], env, spec)
+    for _, _, enum, variant, binding, body in node[3]:
+        if enum is None or variant == subject.name:
+            inner = dict(env)
+            if binding not in (None, "_"):
+                inner[binding] = subject.payload
+            result = evaluate(functions, body, inner, spec)
+            for name in env:
+                env[name] = inner[name]
+            return result
+    raise AssertionError("the checker ensures that one arm matches")
+
+
 def execute(functions, node, env, spec):
     kind = node[0]
     if kind == "let":
@@ -58,6 +82,8 @@ def execute(functions, node, env, spec):
         branch = then if evaluate(functions, cond, env) else other
         if branch:
             evaluate(functions, branch, env)
+    elif kind == "cases":
+        match(functions, node, env, spec)
     else:
         loop(functions, node, env)
 
@@ -98,6 +124,14 @@ def evaluate(functions, node, env, spec=False):
         for name in env:
             env[name] = inner[name]
         return result
+    if kind == "match":
+        return match(functions, node, env, spec)
+    if kind == "variant":
+        _, _, enum, variant, payload = node
+        value = None if payload is None else evaluate(functions, payload, env, spec)
+        if type(value) is int and not 0 <= value < 2**64:
+            raise RppError(line, "payload is outside u64")
+        return Variant(enum, variant, value)
     if kind == "struct":
         _, _, name, inits = node
         given = {field: evaluate(functions, value, env, spec)

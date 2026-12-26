@@ -201,7 +201,9 @@ class RppTests(unittest.TestCase):
         for name, args, output in [
                 ("bank", [], "70"), ("slices", [], "60"), ("loops", [], "60"),
                 ("parser", ["2026"], "Parsed { ok: true, value: 2026 }"),
-                ("parser", ["12a"], "Parsed { ok: false, value: 0 }")]:
+                ("parser", ["12a"], "Parsed { ok: false, value: 0 }"),
+                ("calc", ["12 + 30 - 2"], "Answer::Value(40)"),
+                ("calc", ["1 - 2"], "Answer::Error(4)")]:
             self.assertEqual(self.compiled(name, *args).stdout.strip(), output, name)
 
     @unittest.skipUnless(find_compiler(), "no C compiler")
@@ -258,6 +260,40 @@ class RppTests(unittest.TestCase):
                             program + ".c"], check=True)
             done = subprocess.run([program], capture_output=True, text=True)
         self.assertEqual(done.stdout.strip(), show(self.run_main(self.NESTED)))
+
+    SHAPE = ("enum Shape { Dot, Line(u64), Flag(bool) }"
+             "fn size(s: Shape) -> (r: u64) ensures { r <= 10 } effects {} {"
+             " match s { Shape::Dot => 0, Shape::Line(n) => if n < 10 { n } else { 10 },"
+             " _ => 1 } }")
+
+    def test_enums_run_and_print(self):
+        source = self.SHAPE + (
+            "fn main() -> (r: Shape) effects {} {"
+            " let mut s = Shape::Line(size(Shape::Line(99)));"
+            " match s { Shape::Line(n) => { s = Shape::Line(n + 1); } _ => {} }"
+            " s }")
+        self.assertEqual(show(self.run_main(source)), "Shape::Line(11)")
+        self.assertTrue(self.proven(self.SHAPE))
+
+    def test_match_mistakes(self):
+        for arms, message in [
+                ("E::A => 1", "does not cover E::B"),
+                ("E::A => 1, E::A => 2, E::B(n) => n", "covered twice"),
+                ("E::A => 1, E::B => 2", "wrong number of names"),
+                ("_ => 1, E::A => 2", "must be the last")]:
+            _, errors = load("enum E { A, B(u64) }"
+                             "fn f(e: E) -> (r: u64) effects {} { match e { %s } }" % arms)
+            self.assertIn(message, errors[0], arms)
+
+    def test_calculator(self):
+        with open("examples/calc.rpp", encoding="utf-8") as handle:
+            source = handle.read()
+        self.assertEqual(self.panics(source), [])
+        functions = parse(source)
+        for text, want in [("12 + 30 - 2", "Value(40)"), ("1 - 2", "Error(4)"),
+                           ("12a", "Error(2)"), ("", "Error(0)"), ("1 +", "Error(3)")]:
+            result = call(functions, "main", [tuple(text.encode())])
+            self.assertEqual(show(result), "Answer::" + want, text)
 
     def test_proven_programs_never_fail(self):
         """Random programs: whatever is fully proven must run cleanly."""

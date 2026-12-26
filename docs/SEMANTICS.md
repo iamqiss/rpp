@@ -1,7 +1,7 @@
 # Core language semantics (informal)
 
 ## Values and evaluation
-- Types are `u64`, `bool`, `[u64]` and structs. Values never change,
+- Types are `u64`, `bool`, `[u64]`, structs and enums. Values never change,
   but a variable declared with `let mut` can be given a new one.
 - A name cannot be declared again while it is in scope.
 - Arguments and operands are evaluated left to right. `&&` and `||` skip the
@@ -22,6 +22,13 @@
 - Structs cannot be compared, and one field cannot be assigned on its own:
   give a `mut` variable a whole new struct.
 - A variable cannot share its name with a struct.
+
+## Enums
+- `enum T { Number(u64), End }`, made with `T::Number(1)` or `T::End`. A
+  variant carries at most one value; use a struct to carry more.
+- `match t { T::Number(n) => .., T::End => .. }` must cover every variant or
+  end with `_`. Its arms are either all values or all statements.
+- Enums cannot be compared with `==` or contain themselves.
 
 ## Loops
 - `while cond invariant { .. } decreases { .. } { body }`

@@ -149,6 +149,17 @@ class Writer:
             return self.block_value(node, env, spec)
         if kind == "if":
             return self.branch(node, env, spec)
+        if kind == "match":
+            return self.match_value(node, env, spec)
+        if kind == "variant":
+            _, _, enum, variant, payload = node
+            parts = f".tag = rppv_{enum}__{variant}"
+            if payload is not None:
+                value = self.expr(payload, env, spec)
+                fit = spec and value.kind == "u64"
+                code = f"rt_fit({value.code}, {line})" if fit else value.code
+                parts += f", .u.p_{variant} = {code}"
+            return self.hold(f"(rpps_{enum}){{{parts}}}", enum, spec)
         if kind == "struct":
             _, _, name, inits = node
             parts = []
@@ -261,6 +272,46 @@ class Writer:
                        *second_lines, "}"]
         return Value(temp, first.kind, max(first.bound, second.bound))
 
+    def match(self, node, env, spec, finish):
+        """An if/else chain on the tag. finish() ends each arm's block."""
+        value = self.expr(node[2], env, spec)
+        enum = value.kind
+        subject = self.hold(value.code, enum, spec).code
+        payloads = dict(self.functions.enums[enum])
+        chain = []
+        for _, _, name, variant, binding, body in node[3]:
+            def work():
+                inner = dict(env)
+                if binding not in (None, "_"):
+                    kind = payloads[variant]
+                    inner[binding] = (kind, U64)
+                    self.emit(f"{ctype(kind, False)} v_{binding} = "
+                              f"{subject}.u.p_{variant};")
+                finish(self.block(body, inner, spec))
+            lines, _ = self.capture(work)
+            test = name and f"{subject}.tag == rppv_{enum}__{variant}"
+            chain.append((test, lines))
+        for i, (test, lines) in enumerate(chain):
+            last = i == len(chain) - 1    # the arms are exhaustive
+            if i == 0:
+                self.emit("{" if last else f"if ({test}) {{")
+            else:
+                self.emit("} else {" if last else f"}} else if ({test}) {{")
+            self.lines += lines
+        self.emit("}")
+
+    def match_value(self, node, env, spec):
+        temp, values = self.name(), []
+
+        def finish(value):
+            values.append(value)
+            self.emit(f"{temp} = {value.code};")
+
+        lines, _ = self.capture(lambda: self.match(node, env, spec, finish))
+        self.emit(f"{ctype(values[0].kind, spec)} {temp};")
+        self.lines += lines
+        return Value(temp, values[0].kind, max(v.bound for v in values))
+
     def statement(self, node, env, spec):
         kind = node[0]
         if kind == "let":
@@ -281,6 +332,8 @@ class Writer:
                 self.emit("} else {")
                 self.block(other, env, spec)
             self.emit("}")
+        elif kind == "cases":
+            self.match(node, env, spec, lambda value: None)
         else:
             self.loop(node, env)
 
@@ -356,7 +409,7 @@ def find_compiler():
         filter(shutil.which, ("clang", "gcc", "cc")), None)
 
 
-def c_show(code, kind, structs):
+def c_show(code, kind, program):
     """C statements that print a value the way the interpreter does."""
     if kind == "u64":
         return [f'printf("%" PRIu64, {code});']
@@ -367,14 +420,26 @@ def c_show(code, kind, structs):
                 f"for (uint64_t i = 0; i < {code}.len; i++) "
                 f'printf("%s%" PRIu64, i ? ", " : "", {code}.data[i]);',
                 "putchar(']');"]
+    if kind in program.enums:
+        lines = []
+        for i, (variant, payload) in enumerate(program.enums[kind]):
+            lines.append(("else " if i else "")
+                         + f"if ({code}.tag == rppv_{kind}__{variant}) {{")
+            opening = "(" if payload else ""
+            lines.append(f'fputs("{kind}::{variant}{opening}", stdout);')
+            if payload:
+                lines += c_show(f"{code}.u.p_{variant}", payload, program)
+                lines.append("putchar(')');")
+            lines.append("}")
+        return lines
     lines = [f'fputs("{kind} {{ ", stdout);']
-    for i, (field, type_) in enumerate(structs[kind]):
+    for i, (field, type_) in enumerate(program.structs[kind]):
         lines.append(f'fputs("{", " if i else ""}{field}: ", stdout);')
-        lines += c_show(f"{code}.f_{field}", type_, structs)
+        lines += c_show(f"{code}.f_{field}", type_, program)
     return lines + ['fputs(" }", stdout);']
 
 
-def c_main(entry, free_all, structs):
+def c_main(entry, free_all, program):
     kinds = [kind for _, kind in entry.params]
     if kinds not in ([], ["[u64]"]):
         return []
@@ -390,7 +455,7 @@ def c_main(entry, free_all, structs):
     else:
         lines += ["(void)argc; (void)argv;",
                   f"{ctype(result, False)} r = rpp_main();"]
-    lines += c_show("r", result, structs)
+    lines += c_show("r", result, program)
     return lines + ["putchar('\\n');", f"{free_all}();", "return 0;", "}", "#endif"]
 
 
@@ -405,8 +470,17 @@ def generate(functions, stem):
               "typedef struct { const uint64_t *data; uint64_t len; } rt_slice;",
               "#endif",
               f"void {free_all}(void);    /* frees every slice R++ allocated */", ""]
-    for name, fields in functions.structs.items():
-        inside = " ".join(f"{ctype(kind, False)} f_{f};" for f, kind in fields)
+    for name in functions.order:
+        if name in functions.structs:
+            inside = " ".join(f"{ctype(kind, False)} f_{f};"
+                              for f, kind in functions.structs[name])
+        else:
+            variants = functions.enums[name]
+            tags = ", ".join(f"rppv_{name}__{v}" for v, _ in variants)
+            header.append(f"enum {{ {tags} }};")
+            union = " ".join(f"{ctype(kind, False)} p_{v};"
+                             for v, kind in variants if kind)
+            inside = "uint64_t tag;" + (f" union {{ {union} }} u;" if union else "")
         header.append(f"typedef struct {{ {inside} }} rpps_{name};")
     for fn in functions.values():
         if fn.body is None:
@@ -420,5 +494,5 @@ def generate(functions, stem):
     entry = functions.get("main")
     source = [f'#include "{stem}.h"', RUNTIME.replace("FREE_ALL", free_all),
               *writer.statics, *writer.lines,
-              *(c_main(entry, free_all, functions.structs) if entry else [])]
+              *(c_main(entry, free_all, functions) if entry else [])]
     return "\n".join(header) + "\n", "\n".join(source) + "\n"
