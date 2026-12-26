@@ -83,6 +83,55 @@ class RppTests(unittest.TestCase):
         with self.assertRaises(RppError):
             self.run_main("fn main() -> (r: u64) effects {} { [1, 2][2] }")
 
+    LOOP = ("fn f(s: [u64]) -> (m: u64) effects {{}} {{"
+            " let mut i = 0; let mut best = 0;"
+            " while i < len(s) invariant {{ {inv} }} decreases {{ {dec} }} {{"
+            "   if s[i] > best {{ best = s[i]; }} i = i + 1; }}"
+            " best }}")
+
+    def test_loop_is_proven(self):
+        self.assertTrue(self.proven(
+            self.LOOP.format(inv="i <= len(s)", dec="len(s) - i")))
+
+    def test_wrong_invariant_is_not_proven(self):
+        self.assertFalse(self.proven(
+            self.LOOP.format(inv="i < len(s)", dec="len(s) - i")))
+
+    def test_bad_measure_stops_the_loop(self):
+        source = self.LOOP.format(inv="i <= len(s)", dec="i")
+        self.assertFalse(self.proven(source))
+        with self.assertRaises(RppError):
+            self.run_main(source + "fn main() -> (r: u64) effects {} { f([1]) }")
+
+    def test_loop_without_decreases_needs_diverge(self):
+        _, errors = load("fn f() -> (r: u64) effects {} { while false {} 0 }")
+        self.assertIn("diverge", errors[0])
+
+    def test_only_mut_can_change(self):
+        _, errors = load("fn f() -> (r: u64) effects {} { let x = 1; x = 2; x }")
+        self.assertIn("not a mutable", errors[0])
+
+    def test_assignment_in_if(self):
+        self.assertEqual(self.run_main(
+            "fn main() -> (r: u64) effects {} {"
+            " let mut x = 1; if x == 1 { x = 5; } else { x = 9; } x }"), 5)
+
+    def test_same_assignment_in_both_branches(self):
+        self.assertFalse(self.proven(
+            "fn f(y: u64, c: bool) -> (r: u64) ensures { r == 0 } effects {}"
+            " { let mut x = 0; if c { x = y; } else { x = y; } x }"))
+
+    def test_later_facts_cannot_justify_an_earlier_read(self):
+        functions, errors = load(
+            "fn f(s: [u64]) -> (r: u64) effects {} {"
+            " let mut i = 0;"
+            " while i < 1 decreases { s[0] } {"
+            "   while false invariant { len(s) > 0 } decreases { 0 } {}"
+            "   i = i + 1; } i }")
+        self.assertEqual(errors, [])
+        measure = [r for r in verify(functions) if "measure" in r[2]]
+        self.assertFalse(measure[-1][0])
+
     def test_proven_programs_never_fail(self):
         """Random programs: whatever is fully proven must run cleanly."""
         rng = random.Random(1)

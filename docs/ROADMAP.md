@@ -5,10 +5,11 @@
 - [x] 2. Prove simple contracts (built-in linear prover)
 - [ ] 2b. Optional SMT solver for what the built-in prover cannot settle
 - [x] 3a. Read-only slices with bounds proofs
-- [ ] 3b. Mutable slices and ownership
+- [x] 3b. Loops with invariants and termination measures
+- [ ] 3c. Mutable slices and ownership
 - [ ] 4. Compile to C, so it can be called from C and Rust
 - [ ] 5. A proven, panic-free parser as the first real demo
-- [ ] 6. Self-hosting: rewrite R++ in R++ (needs structs, enums, loops,
+- [ ] 6. Self-hosting: rewrite R++ in R++ (needs structs, enums,
       growable memory and compiling to native code)
 
 Later: the bare-metal profile, then the hosted profile.

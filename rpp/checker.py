@@ -4,6 +4,15 @@ from .syntax import RppError
 EFFECTS = {"alloc", "block", "panic", "diverge", "mmio", "spawn", "net", "fs"}
 
 
+def has_statements(node):
+    """Does an expression hide a loop or an assignment?"""
+    if isinstance(node, list):
+        return any(has_statements(n) for n in node)
+    if not isinstance(node, tuple):
+        return False
+    return node[0] in ("while", "when", "assign") or any(map(has_statements, node))
+
+
 def check(functions):
     """Return a list of error messages. Empty means the program passed."""
     errors, calls = [], {name: set() for name in functions}
@@ -52,10 +61,8 @@ def check_function(fn, functions, called):
             expect(node[2], "bool", env, in_contract)
             return "bool"
         if kind == "block":
-            inner = dict(env)
-            for name, value in node[2]:
-                inner[name] = infer(value, inner, in_contract)
-            return infer(node[3], inner, in_contract)
+            # Inside an expression, outer variables cannot be assigned.
+            return block(node, env, set(), in_contract)
         if kind == "array":
             for item in node[2]:
                 expect(item, "u64", env, in_contract)
@@ -66,7 +73,11 @@ def check_function(fn, functions, called):
             return "u64"
         if kind == "if":
             expect(node[2], "bool", env, in_contract)
+            if node[4] is None:
+                raise RppError(line, "this if needs an else with a value")
             first = infer(node[3], env, in_contract)
+            if first is None:
+                raise RppError(line, "this if needs a value in each branch")
             expect(node[4], first, env, in_contract)
             return first
         if kind == "binary":
@@ -110,7 +121,50 @@ def check_function(fn, functions, called):
     def expect(node, wanted, env, in_contract):
         got = infer(node, env, in_contract)
         if got != wanted:
-            raise RppError(node[1], f"expected {wanted}, found {got}")
+            raise RppError(node[1], f"expected {wanted}, found {got or 'no value'}")
+
+    def block(node, env, mutable, in_contract):
+        env, mutable = dict(env), set(mutable)
+        for statement in node[2]:
+            execute(statement, env, mutable, in_contract)
+        return None if node[3] is None else infer(node[3], env, in_contract)
+
+    def execute(node, env, mutable, in_contract):
+        kind, line = node[0], node[1]
+        if in_contract and (kind != "let" or node[3]):
+            raise RppError(line, "contracts can only use a plain let")
+        if kind == "let":
+            _, _, name, is_mutable, value = node
+            if name in env:
+                raise RppError(line, f"{name} is already declared")
+            env[name] = infer(value, env, in_contract)
+            if is_mutable:
+                mutable.add(name)
+        elif kind == "assign":
+            _, _, name, value = node
+            if name not in mutable:
+                raise RppError(line, f"{name} is not a mutable variable here")
+            expect(value, env[name], env, in_contract)
+        elif kind == "when":
+            _, _, cond, then, other = node
+            expect(cond, "bool", env, in_contract)
+            for branch in (then, other):
+                if branch:
+                    block(branch, env, mutable, in_contract)
+        else:
+            _, _, cond, invariants, decreases, body = node
+            if has_statements(cond):
+                raise RppError(line, "a loop condition cannot contain statements")
+            expect(cond, "bool", env, in_contract)
+            for invariant in invariants:
+                expect(invariant, "bool", env, True)
+            if decreases:
+                expect(decreases, "u64", env, True)
+            elif "diverge" not in fn.effects:
+                raise RppError(line, f"this loop has no decreases, so {fn.name} "
+                                     "needs the diverge effect")
+            if block(body, env, mutable, in_contract) is not None:
+                raise RppError(line, "a loop body cannot end in a value")
 
     params = dict(fn.params)
     for clause in fn.requires:

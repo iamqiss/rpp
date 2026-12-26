@@ -5,7 +5,7 @@ fn first_or(s: [u64], fallback: u64) -> (x: u64)
     if len(s) == 0 { fallback } else { s[0] }
 }
 
-// No loops yet, so walking a slice uses recursion.
+// Recursive version. See loops.rpp for the same job with a loop.
 fn sum_from(s: [u64], i: u64) -> (total: u64)
     requires { i <= len(s) }
     effects { diverge }

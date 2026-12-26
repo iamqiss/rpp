@@ -1,0 +1,35 @@
+// No recursion and no diverge: both loops are proven to end.
+fn sum(s: [u64]) -> (total: u64)
+    effects {}
+{
+    let mut i = 0;
+    let mut acc = 0;
+    while i < len(s)
+        invariant { i <= len(s) }
+        decreases { len(s) - i }
+    {
+        acc = acc + s[i];
+        i = i + 1;
+    }
+    acc
+}
+
+fn find(s: [u64], wanted: u64) -> (at: u64)
+    ensures { at <= len(s) }
+    effects {}
+{
+    let mut i = 0;
+    while i < len(s) && s[i] != wanted
+        invariant { i <= len(s) }
+        decreases { len(s) - i }
+    {
+        i = i + 1;
+    }
+    i
+}
+
+fn main() -> (total: u64)
+    effects {}
+{
+    sum([10, 20, 30])
+}

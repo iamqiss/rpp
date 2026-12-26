@@ -104,8 +104,10 @@ def prove(facts, goal):
                     return True
             else:
                 choices.append(f)
+        if infeasible(linear):    # also prunes dead branches early
+            return True
         if not choices:
-            return infeasible(linear)
+            return False
         budget[0] -= 1
         if budget[0] < 0:
             raise GiveUp
@@ -131,6 +133,17 @@ def may_trap(node):
         if right[0] != "int" or right[2] == 0:
             return True
     return any(may_trap(n) for n in node[2:])
+
+
+def assigned(node):
+    """Names assigned anywhere inside a piece of syntax."""
+    found = set()
+    if isinstance(node, tuple) and node[0] == "assign":
+        found.add(node[2])
+    if isinstance(node, (tuple, list)):
+        for child in node:
+            found |= assigned(child)
+    return found
 
 
 class Prover:
@@ -196,6 +209,89 @@ class Prover:
         for clause in fn.ensures:
             self.require(clause, after, TRUE, clause[1], f"ensures of {fn.name}")
 
+    def choose(self, cond, a, b):
+        """The value that is a when cond holds and b when it does not."""
+        if isinstance(a, tuple):
+            return ("or", ("and", cond, a), ("and", neg(cond), b))
+        if isinstance(a, Slice):
+            out = self.symbol("[u64]")
+            self.facts += [("or", neg(cond), eq(out.length, a.length)),
+                           ("or", cond, eq(out.length, b.length))]
+            return out
+        out = self.unknown("if", self.count)
+        self.facts += [("or", neg(cond), eq(out, a)),
+                       ("or", cond, eq(out, b))]
+        return out
+
+    def havoc(self, env, names):
+        """A copy of env where the named variables could hold anything."""
+        out = dict(env)
+        for name in sorted(names & env.keys()):
+            old = env[name]
+            out[name] = self.symbol("[u64]" if isinstance(old, Slice) else
+                                    "bool" if isinstance(old, tuple) else "u64")
+        return out
+
+    def statement(self, node, env, path, spec):
+        kind = node[0]
+        if kind == "let":
+            env[node[2]] = self.value(node[4], env, path, spec)
+        elif kind == "assign":
+            env[node[2]] = self.value(node[3], env, path, spec)
+        elif kind == "when":
+            _, _, expr, then, other = node
+            cond = self.value(expr, env, path, spec)
+            a, b = dict(env), dict(env)
+            self.value(then, a, ("and", path, cond), spec)
+            if other:
+                self.value(other, b, ("and", path, neg(cond)), spec)
+            for name in env:
+                env[name] = (a[name] if a[name] is b[name]
+                             else self.choose(cond, a[name], b[name]))
+        else:
+            self.loop(node, env, path)
+
+    def measure(self, node, env, path):
+        self.traps = []
+        number = self.value(node, env, path, True)
+        return number, ("and", *self.traps)
+
+    def loop(self, node, env, path):
+        _, line, cond, invariants, decreases, body = node
+        for clause in invariants:
+            self.require(clause, env, path, clause[1], "loop invariant on entry")
+        changed = assigned(body)
+
+        # One arbitrary iteration. The invariant can be assumed because it
+        # is proven or tested before every iteration.
+        mark = len(self.facts)
+        head = self.havoc(env, changed)
+        for clause in invariants:
+            self.assume(clause, head, path)
+        inside = ("and", path, self.value(cond, head, path, False))
+        if decreases:
+            start, safe = self.measure(decreases, head, inside)
+            # Reading the measure happens now, so later facts must not help.
+            readable = prove(self.facts + [inside], safe)
+        end = dict(head)
+        self.value(body, end, inside, False)
+        for clause in invariants:
+            self.require(clause, end, inside, clause[1], "loop invariant kept")
+        if decreases:
+            stop, safe_stop = self.measure(decreases, end, inside)
+            goal = ("and", le(num(0), start), lt(stop, start), safe_stop)
+            self.oblige(goal, inside, line, "loop measure decreases",
+                        may_trap(decreases) or not readable)
+        del self.facts[mark:]
+
+        # After the loop: the invariant holds and the condition is false.
+        after = self.havoc(env, changed)
+        for clause in invariants:
+            self.assume(clause, after, path)
+        done = neg(self.value(cond, after, path, True))
+        self.facts.append(("or", neg(path), done))
+        env.update(after)
+
     def value(self, node, env, path, spec):
         """Symbolic value of an expression. spec=True inside contracts."""
         kind, line = node[0], node[1]
@@ -209,9 +305,12 @@ class Prover:
             return neg(self.value(node[2], env, path, spec))
         if kind == "block":
             inner = dict(env)
-            for name, expr in node[2]:
-                inner[name] = self.value(expr, inner, path, spec)
-            return self.value(node[3], inner, path, spec)
+            for statement in node[2]:
+                self.statement(statement, inner, path, spec)
+            out = None if node[3] is None else self.value(node[3], inner, path, spec)
+            for name in env:
+                env[name] = inner[name]
+            return out
         if kind == "array":
             items = [self.value(e, env, path, spec) for e in node[2]]
             self.count += 1
@@ -231,17 +330,7 @@ class Prover:
             cond = self.value(node[2], env, path, spec)
             a = self.value(node[3], env, ("and", path, cond), spec)
             b = self.value(node[4], env, ("and", path, neg(cond)), spec)
-            if isinstance(a, tuple):
-                return ("or", ("and", cond, a), ("and", neg(cond), b))
-            if isinstance(a, Slice):
-                out = self.symbol("[u64]")
-                self.facts += [("or", neg(cond), eq(out.length, a.length)),
-                               ("or", cond, eq(out.length, b.length))]
-                return out
-            out = self.unknown("if", self.count)
-            self.facts += [("or", neg(cond), eq(out, a)),
-                           ("or", cond, eq(out, b))]
-            return out
+            return self.choose(cond, a, b)
         if kind == "call":
             _, _, name, args = node
             callee = self.functions[name]

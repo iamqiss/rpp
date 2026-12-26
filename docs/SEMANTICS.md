@@ -1,7 +1,9 @@
 # Core language semantics (informal)
 
 ## Values and evaluation
-- Types are `u64`, `bool` and `[u64]`. Values never change.
+- Types are `u64`, `bool` and `[u64]`. Values never change,
+  but a variable declared with `let mut` can be given a new one.
+- A name cannot be declared again while it is in scope.
 - Arguments and operands are evaluated left to right. `&&` and `||` skip the
   right side when the left side decides the answer.
 - In code, `+ - *` stop the program if the result leaves the `u64` range.
@@ -12,6 +14,17 @@
 - `len(s)` is its length and `s[i]` reads an element. Reading outside the
   slice stops the program, in code and in contracts alike.
 - Slices cannot be changed or compared, so no ownership rules are needed yet.
+
+## Loops
+- `while cond invariant { .. } decreases { .. } { body }`
+- Each `invariant` must hold before the first test and after every iteration.
+- `decreases` must be zero or more when an iteration starts and get smaller
+  during it, so the loop ends. A loop without it needs `diverge`.
+- Both are proven where possible and otherwise tested while running.
+- After a loop, a proof knows only the invariants and that `cond` is false
+  about the variables the loop assigns.
+- An `if` without a value is a statement. Outer variables can be assigned in
+  statements, not inside an `if` that produces a value.
 
 ## Contracts
 - Arithmetic in `requires` and `ensures` uses mathematical integers, so it

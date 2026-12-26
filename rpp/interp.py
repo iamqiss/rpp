@@ -28,6 +28,41 @@ def call(functions, name, args):
     return result
 
 
+def execute(functions, node, env, spec):
+    kind = node[0]
+    if kind == "let":
+        env[node[2]] = evaluate(functions, node[4], env, spec)
+    elif kind == "assign":
+        env[node[2]] = evaluate(functions, node[3], env, spec)
+    elif kind == "when":
+        _, _, cond, then, other = node
+        branch = then if evaluate(functions, cond, env) else other
+        if branch:
+            evaluate(functions, branch, env)
+    else:
+        loop(functions, node, env)
+
+
+def loop(functions, node, env):
+    _, line, cond, invariants, decreases, body = node
+
+    def test_invariants():
+        for invariant in invariants:
+            if not evaluate(functions, invariant, env, True):
+                raise RppError(invariant[1], "loop invariant failed")
+
+    test_invariants()
+    while evaluate(functions, cond, env):
+        if decreases:
+            before = evaluate(functions, decreases, env, True)
+        evaluate(functions, body, env)
+        test_invariants()
+        if decreases:
+            after = evaluate(functions, decreases, env, True)
+            if not (before >= 0 and after < before):
+                raise RppError(line, "loop measure did not decrease")
+
+
 def evaluate(functions, node, env, spec=False):
     kind, line = node[0], node[1]
     if kind in ("int", "bool"):
@@ -38,9 +73,12 @@ def evaluate(functions, node, env, spec=False):
         return not evaluate(functions, node[2], env, spec)
     if kind == "block":
         inner = dict(env)
-        for name, value in node[2]:
-            inner[name] = evaluate(functions, value, inner, spec)
-        return evaluate(functions, node[3], inner, spec)
+        for statement in node[2]:
+            execute(functions, statement, inner, spec)
+        result = None if node[3] is None else evaluate(functions, node[3], inner, spec)
+        for name in env:
+            env[name] = inner[name]
+        return result
     if kind == "array":
         items = tuple(evaluate(functions, e, env, spec) for e in node[2])
         if any(not 0 <= item < 2**64 for item in items):

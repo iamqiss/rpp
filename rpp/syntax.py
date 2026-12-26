@@ -15,7 +15,8 @@ TOKEN = re.compile(r"""
 """, re.VERBOSE)
 
 KEYWORDS = {"fn", "extern", "let", "if", "else", "true", "false",
-            "requires", "ensures", "effects"}
+            "requires", "ensures", "effects",
+            "mut", "while", "invariant", "decreases"}
 
 LEVELS = [["||"], ["&&"], ["==", "!=", "<", "<=", ">", ">="],
           ["+", "-"], ["*", "/", "%"]]
@@ -137,15 +138,49 @@ class Parser:
 
     def block(self):
         line = self.take("{")[2]
-        lets = []
-        while self.accept("let"):
-            name = self.take(kind="name")[1]
-            self.take("=")
-            lets.append((name, self.expr()))
-            self.take(";")
-        value = self.expr()
-        self.take("}")
-        return ("block", line, lets, value)
+        statements, value = [], None
+        while not self.accept("}"):
+            kind, text, at = self.peek
+            if self.accept("let"):
+                mutable = self.accept("mut")
+                name = self.take(kind="name")[1]
+                self.take("=")
+                statements.append(("let", at, name, mutable, self.expr()))
+                self.take(";")
+            elif self.accept("while"):
+                statements.append(self.loop(at))
+            elif kind == "name" and self.tokens[self.i + 1][1] == "=":
+                self.i += 2
+                statements.append(("assign", at, text, self.expr()))
+                self.take(";")
+            else:
+                if text == "if":
+                    # An if whose blocks have no value is a statement.
+                    start = self.i
+                    _, _, cond, then, other = self.primary()
+                    if then[3] is None and (other is None or other[3] is None):
+                        statements.append(("when", at, cond, then, other))
+                        continue
+                    self.i = start
+                value = self.expr()
+                self.take("}")
+                break
+        return ("block", line, statements, value)
+
+    def loop(self, line):
+        cond = self.expr()
+        invariants, decreases = [], None
+        while self.peek[1] in ("invariant", "decreases"):
+            clause = self.take()[1]
+            self.take("{")
+            if clause == "invariant":
+                invariants.append(self.expr())
+            elif decreases is None:
+                decreases = self.expr()
+            else:
+                raise RppError(line, "a loop takes one decreases clause")
+            self.take("}")
+        return ("while", line, cond, invariants, decreases, self.block())
 
     def expr(self, level=0):
         if level == len(LEVELS):
@@ -195,8 +230,8 @@ class Parser:
         if text == "if":
             cond = self.expr()
             then = self.block()
-            self.take("else")
-            return ("if", line, cond, then, self.block())
+            other = self.block() if self.accept("else") else None
+            return ("if", line, cond, then, other)
         if kind == "name":
             if not self.accept("("):
                 return ("var", line, text)
