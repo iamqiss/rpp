@@ -1,6 +1,6 @@
 // No recursion and no diverge: both loops are proven to end.
 fn sum(s: [u64]) -> (total: u64)
-    effects {}
+    effects { panic }
 {
     let mut i = 0;
     let mut acc = 0;
@@ -29,7 +29,7 @@ fn find(s: [u64], wanted: u64) -> (at: u64)
 }
 
 fn main() -> (total: u64)
-    effects {}
+    effects { panic }
 {
     sum([10, 20, 30])
 }

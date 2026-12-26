@@ -1,0 +1,29 @@
+// Everything here is proven, so nothing needs the panic effect.
+fn add_capped(a: u64, b: u64) -> (sum: u64)
+    ensures { sum >= a && sum >= b }
+    effects {}
+{
+    // 18446744073709551615 is the largest u64.
+    if a <= 18446744073709551615 - b { a + b } else { 18446744073709551615 }
+}
+
+fn total(s: [u64]) -> (sum: u64)
+    effects {}
+{
+    let mut i = 0;
+    let mut acc = 0;
+    while i < len(s)
+        invariant { i <= len(s) }
+        decreases { len(s) - i }
+    {
+        acc = add_capped(acc, s[i]);
+        i = i + 1;
+    }
+    acc
+}
+
+fn main() -> (sum: u64)
+    effects {}
+{
+    total([10, 20, 30])
+}

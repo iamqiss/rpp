@@ -149,7 +149,8 @@ def assigned(node):
 class Prover:
     def __init__(self, functions):
         self.functions = functions
-        self.results = []    # (proven, line, description)
+        self.results = []    # (proven, line, description, function)
+        self.current = None
         self.facts, self.count, self.opaque = [], 0, {}
         self.traps = []      # bounds a contract needs in order not to fail
 
@@ -173,7 +174,7 @@ class Prover:
 
     def oblige(self, goal, path, line, what, trap=False):
         proven = not trap and prove(self.facts + [path], goal)
-        self.results.append((proven, line, what))
+        self.results.append((proven, line, what, self.current))
 
     def element(self, items, at):
         """One symbol per (slice, index), so equal reads are equal."""
@@ -198,8 +199,12 @@ class Prover:
         self.oblige(goal, path, line, what, may_trap(node))
 
     def function(self, fn):
-        self.facts, self.opaque = [], {}
+        self.facts, self.opaque, self.current = [], {}, fn.name
         env = {name: self.symbol(kind) for name, kind in fn.params}
+        if fn.name == "main" and not fn.params:
+            # No R++ caller has to prove this one.
+            for clause in fn.requires:
+                self.require(clause, env, TRUE, clause[1], "requires of main")
         for clause in fn.requires:
             self.assume(clause, env, TRUE)
         if fn.body is None:
@@ -387,3 +392,11 @@ def verify(functions):
     for fn in functions.values():
         prover.function(fn)
     return prover.results
+
+
+def panic_errors(functions, results):
+    """A function that can stop on a failed check must say so."""
+    return list(dict.fromkeys(
+        f"line {line}: {what} is not proven, so {name} needs the panic effect"
+        for proven, line, what, name in results
+        if not proven and "panic" not in functions[name].effects))

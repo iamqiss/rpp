@@ -13,9 +13,9 @@ fn take(balance: u64, wanted: u64) -> (left: u64)
     balance - min(balance, wanted)
 }
 
-// The prover cannot rule out overflow here, so it stays a run-time check.
+// This can overflow, so it stays a run-time check and must declare panic.
 fn next(x: u64) -> (y: u64)
-    effects {}
+    effects { panic }
 {
     x + 1
 }

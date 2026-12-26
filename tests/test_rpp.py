@@ -3,7 +3,7 @@ import unittest
 
 from rpp.checker import check
 from rpp.interp import call
-from rpp.prover import verify
+from rpp.prover import panic_errors, verify
 from rpp.syntax import RppError, parse
 
 
@@ -131,6 +131,33 @@ class RppTests(unittest.TestCase):
         self.assertEqual(errors, [])
         measure = [r for r in verify(functions) if "measure" in r[2]]
         self.assertFalse(measure[-1][0])
+
+    def panics(self, source):
+        functions, errors = load(source)
+        self.assertEqual(errors, [])
+        return panic_errors(functions, verify(functions))
+
+    def test_unproven_check_needs_panic(self):
+        source = "fn f(a: u64) -> (r: u64) effects {%s} { a + 1 }"
+        self.assertIn("needs the panic effect", self.panics(source % "")[0])
+        self.assertEqual(self.panics(source % "panic"), [])
+
+    def test_callers_inherit_panic(self):
+        _, errors = load(
+            "fn f(a: u64) -> (r: u64) effects { panic } { a + 1 }"
+            "fn g() -> (r: u64) effects {} { f(1) }")
+        self.assertIn("does not declare: panic", errors[0])
+
+    def test_main_requires_is_checked(self):
+        self.assertIn("requires of main", self.panics(
+            "fn main() -> (r: u64) requires { false } effects {} { 0 }")[0])
+
+    def test_panic_free_example(self):
+        with open("examples/panic_free.rpp", encoding="utf-8") as handle:
+            source = handle.read()
+        self.assertEqual(self.panics(source), [])
+        self.assertTrue(self.proven(source))
+        self.assertEqual(self.run_main(source), 60)
 
     def test_proven_programs_never_fail(self):
         """Random programs: whatever is fully proven must run cleanly."""

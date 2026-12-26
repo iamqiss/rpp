@@ -5,7 +5,7 @@ independent project, not an Anthropic one.
 
 **Status: early prototype.** A tiny core with `u64`, `bool`, read-only slices, loops, effect checking
 and a small prover for linear arithmetic. What it cannot prove is checked at run
-time. It does not compile to machine code. The rules are in
+time, and the function has to declare `panic`. It does not compile to machine code. The rules are in
 [docs/SEMANTICS.md](docs/SEMANTICS.md).
 
 ## Run it
@@ -16,6 +16,7 @@ Needs Python 3.8+ and no other packages.
     python -m rpp check examples/prove.rpp
     python -m rpp check examples/slices.rpp
     python -m rpp check examples/loops.rpp
+    python -m rpp check examples/panic_free.rpp
     python -m rpp run examples/bank.rpp
     python -m rpp check examples/sneaky.rpp          # rejected
     python -m rpp run examples/broken_promise.rpp    # fails at run time

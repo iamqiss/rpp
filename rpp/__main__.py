@@ -2,7 +2,7 @@ import sys
 
 from .checker import check
 from .interp import call
-from .prover import verify
+from .prover import panic_errors, verify
 from .syntax import RppError, parse
 
 
@@ -15,17 +15,19 @@ def main(argv):
         with open(path, encoding="utf-8") as handle:
             functions = parse(handle.read())
         errors = check(functions)
+        if not errors:
+            results = verify(functions)
+            errors = panic_errors(functions, results)
         if errors:
             print("\n".join(errors))
             return 1
         if command == "check":
-            results = verify(functions)
             unproven = [r for r in results if not r[0]]
             foreign = [f.name for f in functions.values() if f.body is None]
             print("build report")
             print(f"  proven    {len(results) - len(unproven)}")
             print(f"  checked   {len(unproven)} at run time")
-            for _, line, what in unproven:
+            for _, line, what, _ in unproven:
                 print(f"    line {line}: {what}")
             print(f"  assumed   {len(foreign)} foreign functions {' '.join(foreign)}")
             return 0

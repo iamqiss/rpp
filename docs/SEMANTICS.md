@@ -46,9 +46,15 @@
   two unknowns, `/` or `%`, and it never marks a contract as proven if it
   calls a function or divides by anything but a nonzero number.
 
-## Known gap
-A check that is not proven can stop a function that does not declare `panic`.
-A program is panic-free only when the report shows nothing left to check.
+## Panic
+- A function with any check that is not proven must declare `panic`. This
+  covers arithmetic, division, indexing, `requires` at a call, `ensures`,
+  invariants and loop measures. Callers inherit the effect.
+- So a function without `panic` never stops on a failed check.
+- A contract that calls a function, builds a slice or divides by anything but
+  a nonzero number is never proven, so it needs `panic`.
+- This does not cover running out of stack or memory: deep recursion can
+  still crash. It also relies on every `extern` declaration being true.
 
 ## Trusted
 The parser, checker, prover and Python itself. The prover has tests, but no
