@@ -1,0 +1,9 @@
+// Fails on purpose: add() claims to be pure but uses the network.
+extern fn upload(x: u64) -> (ok: bool) effects { net };
+
+fn add(a: u64, b: u64) -> (sum: u64)
+    effects {}
+{
+    let sent = upload(a);
+    a + b
+}

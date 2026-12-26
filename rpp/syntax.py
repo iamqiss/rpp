@@ -1,0 +1,190 @@
+"""Lexer and parser. Expressions are tuples: (kind, line, ...)."""
+import re
+from dataclasses import dataclass
+
+
+class RppError(Exception):
+    def __init__(self, line, message):
+        super().__init__(f"line {line}: {message}")
+
+
+TOKEN = re.compile(r"""
+    (?P<skip>[ \t\r]+|//[^\n]*)|(?P<nl>\n)|
+    (?P<int>\d+)|(?P<name>[A-Za-z_]\w*)|
+    (?P<op>->|==|!=|<=|>=|&&|\|\||[-+*/%<>!=(){},:;])
+""", re.VERBOSE)
+
+KEYWORDS = {"fn", "extern", "let", "if", "else", "true", "false",
+            "requires", "ensures", "effects"}
+
+LEVELS = [["||"], ["&&"], ["==", "!=", "<", "<=", ">", ">="],
+          ["+", "-"], ["*", "/", "%"]]
+
+
+@dataclass
+class Function:
+    name: str
+    line: int
+    params: list      # [(name, type)]
+    result: tuple     # (name, type)
+    requires: list
+    ensures: list
+    effects: set
+    body: tuple       # None for extern functions
+
+
+def lex(source):
+    tokens, pos, line = [], 0, 1
+    while pos < len(source):
+        match = TOKEN.match(source, pos)
+        if not match:
+            raise RppError(line, f"unexpected character {source[pos]!r}")
+        kind, text = match.lastgroup, match.group()
+        pos = match.end()
+        if kind == "nl":
+            line += 1
+        elif kind != "skip":
+            if kind == "name" and text in KEYWORDS:
+                kind = "kw"
+            tokens.append((kind, text, line))
+    tokens.append(("eof", "end of file", line))
+    return tokens
+
+
+class Parser:
+    def __init__(self, source):
+        self.tokens, self.i = lex(source), 0
+
+    @property
+    def peek(self):
+        return self.tokens[self.i]
+
+    def take(self, text=None, kind=None):
+        tok = self.peek
+        if (text and tok[1] != text) or (kind and tok[0] != kind):
+            raise RppError(tok[2], f"expected {text or kind}, found {tok[1]!r}")
+        self.i += 1
+        return tok
+
+    def accept(self, text):
+        if self.peek[1] == text:
+            self.i += 1
+            return True
+        return False
+
+    def program(self):
+        functions = {}
+        while self.peek[0] != "eof":
+            fn = self.function()
+            if fn.name in functions:
+                raise RppError(fn.line, f"function {fn.name} is defined twice")
+            functions[fn.name] = fn
+        return functions
+
+    def typed_name(self):
+        name = self.take(kind="name")[1]
+        self.take(":")
+        type_tok = self.take(kind="name")
+        if type_tok[1] not in ("u64", "bool"):
+            raise RppError(type_tok[2], f"unknown type {type_tok[1]}")
+        return name, type_tok[1]
+
+    def function(self):
+        extern = self.accept("extern")
+        line = self.take("fn")[2]
+        name = self.take(kind="name")[1]
+        self.take("(")
+        params = []
+        while not self.accept(")"):
+            params.append(self.typed_name())
+            if not self.accept(","):
+                self.take(")")
+                break
+        self.take("->")
+        self.take("(")
+        result = self.typed_name()
+        self.take(")")
+
+        requires, ensures, effects = [], [], None
+        while self.peek[1] in ("requires", "ensures", "effects"):
+            clause = self.take()[1]
+            self.take("{")
+            if clause == "effects":
+                if effects is not None:
+                    raise RppError(line, "effects listed twice")
+                effects = set()
+                while not self.accept("}"):
+                    effects.add(self.take(kind="name")[1])
+                    if not self.accept(","):
+                        self.take("}")
+                        break
+            else:
+                (requires if clause == "requires" else ensures).append(self.expr())
+                self.take("}")
+        if effects is None:
+            raise RppError(line, f"{name} must declare effects, e.g. effects {{}}")
+
+        body = None
+        if extern:
+            self.take(";")
+        else:
+            body = self.block()
+        return Function(name, line, params, result, requires, ensures, effects, body)
+
+    def block(self):
+        line = self.take("{")[2]
+        lets = []
+        while self.accept("let"):
+            name = self.take(kind="name")[1]
+            self.take("=")
+            lets.append((name, self.expr()))
+            self.take(";")
+        value = self.expr()
+        self.take("}")
+        return ("block", line, lets, value)
+
+    def expr(self, level=0):
+        if level == len(LEVELS):
+            return self.unary()
+        left = self.expr(level + 1)
+        while self.peek[1] in LEVELS[level]:
+            _, op, line = self.take()
+            left = ("binary", line, op, left, self.expr(level + 1))
+            if level == 2:    # comparisons do not chain
+                break
+        return left
+
+    def unary(self):
+        kind, text, line = self.take()
+        if text == "!":
+            return ("not", line, self.unary())
+        if kind == "int":
+            if int(text) >= 2**64:
+                raise RppError(line, "number does not fit in u64")
+            return ("int", line, int(text))
+        if text in ("true", "false"):
+            return ("bool", line, text == "true")
+        if text == "(":
+            inner = self.expr()
+            self.take(")")
+            return inner
+        if text == "if":
+            cond = self.expr()
+            then = self.block()
+            self.take("else")
+            return ("if", line, cond, then, self.block())
+        if kind == "name":
+            if not self.accept("("):
+                return ("var", line, text)
+            args = []
+            while not self.accept(")"):
+                args.append(self.expr())
+                if not self.accept(","):
+                    self.take(")")
+                    break
+            return ("call", line, text, args)
+        raise RppError(line, f"unexpected {text!r}")
+
+
+def parse(source):
+    return Parser(source).program()

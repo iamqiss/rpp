@@ -1,0 +1,13 @@
+// Passes the static checks, then fails when run.
+fn double(x: u64) -> (out: u64)
+    ensures { out == x * 2 }
+    effects {}
+{
+    x + x + 1
+}
+
+fn main() -> (out: u64)
+    effects {}
+{
+    double(4)
+}

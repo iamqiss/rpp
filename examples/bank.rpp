@@ -1,0 +1,13 @@
+fn withdraw(balance: u64, amount: u64) -> (left: u64)
+    requires { amount <= balance }
+    ensures  { left == balance - amount }
+    effects  {}
+{
+    balance - amount
+}
+
+fn main() -> (left: u64)
+    effects {}
+{
+    withdraw(100, 30)
+}
