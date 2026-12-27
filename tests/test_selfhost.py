@@ -8,6 +8,8 @@ from rpp.checker import check
 from rpp.interp import call, show
 from rpp.prover import panic_errors, verify
 from rpp.syntax import RppError, lex, parse
+from tools.outline import load as load_outline
+from tools.outline import outline
 
 KINDS = {"Keyword": "kw", "Word": "name", "Number": "int",
          "Text": "str", "Symbol": "op"}
@@ -114,6 +116,52 @@ class ParserTests(unittest.TestCase):
     def test_deep_nesting(self):
         text = "(" * 2000 + "7" + ")" * 2000
         self.assertIn("value: Value::Is(7)", self.parse_with_rpp(text))
+
+
+TAGS = {"let": "Let", "assign": "Assign", "while": "While",
+        "when": "If", "cases": "Match"}
+
+
+def outline_from_python(source):
+    """What the Python parser sees, in the form the R++ reader reports."""
+    program = parse(source)
+    found = [("Struct", name, len(fields), ())
+             for name, fields in program.structs.items()]
+    found += [("Enum", name, len(variants), ())
+              for name, variants in program.enums.items()]
+    for fn in program.values():
+        body = ()
+        if fn.body is not None:
+            _, _, statements, value = fn.body
+            body = tuple(TAGS[statement[0]] for statement in statements)
+            if value is not None:
+                last = {"if": "If", "match": "Match"}.get(value[0], "Value")
+                body += (last,)
+        found.append(("Function", fn.name, len(fn.params), body))
+    return sorted(found)
+
+
+class OutlineTests(unittest.TestCase):
+    """The outline reader written in R++ must agree with the Python parser."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.reader = load_outline()
+        assert check(cls.reader) == []
+
+    def test_it_is_panic_free(self):
+        self.assertEqual(panic_errors(self.reader, verify(self.reader)), [])
+
+    def test_reads_every_example_including_itself(self):
+        for path in glob.glob("examples/*.rpp"):
+            source = read(path)
+            self.assertEqual(sorted(outline(self.reader, source)),
+                             outline_from_python(source), path)
+
+    def test_broken_files_are_reported(self):
+        for source in ["fn f( ", "struct P { x: u64", "}", "fn"]:
+            with self.assertRaises(ValueError, msg=source):
+                outline(self.reader, source)
 
 
 if __name__ == "__main__":

@@ -16,7 +16,8 @@
 - [x] 6c. Growable lists
 - [x] 6d. The lexer, written in R++
 - [x] 6e. An expression parser written in R++, with the tree in a list
-- [ ] 6f. Grow it to statements and functions
+- [x] 6f. An outline reader in R++: every declaration and statement
+- [ ] 6g. Build expression trees inside those statements
 - [ ] 6. Self-hosting: rewrite R++ in R++ (needs the steps above)
 
 Later: the bare-metal profile, then the hosted profile.

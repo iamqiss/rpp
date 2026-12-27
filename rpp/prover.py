@@ -224,7 +224,9 @@ def prove(facts, goal, path=TRUE):
     """True only if the facts imply the goal.
 
     Using fewer facts is always sound, so start with those that share a symbol
-    with the question and widen the circle only when that is not enough.
+    with the question and widen the circle only when that is not enough. A fact
+    ("def", symbol, formula) defines a new symbol, so it only matters once
+    that symbol does.
     """
     path, goal = simplify(path), simplify(goal)
     if path == FALSE or goal == TRUE:
@@ -233,18 +235,24 @@ def prove(facts, goal, path=TRUE):
         return all(prove(facts, part, path) for part in goal[1:])
     question = [path, simplify(neg(goal))]
     pool = []
-    for fact in map(simplify, facts):
-        pool.extend(fact[1:] if fact[0] == "and" else [fact])
-    if FALSE in pool:
+    for fact in facts:
+        if fact[0] == "def":
+            pool.append((fact[1], simplify(fact[2])))
+        else:
+            fact = simplify(fact)
+            parts = fact[1:] if fact[0] == "and" else [fact]
+            pool.extend((None, part) for part in parts)
+    if any(f == FALSE for _, f in pool):
         return True
     wanted = symbols(question[0]) | symbols(question[1])
     # Most checks follow from plain facts alone, with no cases to work through.
-    plain = [f for f in pool if f[0] != "or"]
+    plain = [f for key, f in pool if key is None and f[0] != "or"]
     if refute(question + [f for f in plain if symbols(f) & wanted], [20]):
         return True
     used = []
     while True:
-        near = [f for f in pool if symbols(f) & wanted]
+        near = [f for key, f in pool
+                if (symbols(f) & wanted if key is None else key in wanted)]
         if len(near) == len(used) and used:
             return False
         used = near
@@ -417,13 +425,17 @@ class Prover:
             return ("or", ("and", cond, a), ("and", neg(cond), b))
         if isinstance(a, Slice):
             out = self.symbol(kind_of(a))
-            self.facts += [("or", neg(cond), eq(out.length, a.length)),
-                           ("or", cond, eq(out.length, b.length))]
+            self.define(out.length, cond, a.length, b.length)
             return out
         out = self.unknown("if", self.count)
-        self.facts += [("or", neg(cond), eq(out, a)),
-                       ("or", cond, eq(out, b))]
+        self.define(out, cond, a, b)
         return out
+
+    def define(self, out, cond, a, b):
+        """out is a when cond holds, and b when it does not."""
+        name = next(iter(out))
+        self.facts += [("def", name, ("or", neg(cond), eq(out, a))),
+                       ("def", name, ("or", cond, eq(out, b)))]
 
     def havoc(self, env, names):
         """A copy of env where the named variables could hold anything."""

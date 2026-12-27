@@ -47,6 +47,11 @@ far deeper than Python's own parser accepts:
     python -m rpp build examples/tree.rpp
     build/tree "(1 + 2) * 3"
 
+The outline reader lists every struct, enum, function and statement in a file,
+its own source included:
+
+    python tools/outline.py examples/outline.rpp
+
 ## License
 
 [MIT](LICENSE)
