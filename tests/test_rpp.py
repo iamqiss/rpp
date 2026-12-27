@@ -203,7 +203,9 @@ class RppTests(unittest.TestCase):
                 ("parser", ["2026"], "Parsed { ok: true, value: 2026 }"),
                 ("parser", ["12a"], "Parsed { ok: false, value: 0 }"),
                 ("calc", ["12 + 30 - 2"], "Answer::Value(40)"),
-                ("calc", ["1 - 2"], "Answer::Error(4)")]:
+                ("calc", ["1 - 2"], "Answer::Error(4)"),
+                ("tokens", ["1+2"],
+                 "[Token::Number(1), Token::Plus, Token::Number(2)]")]:
             self.assertEqual(self.compiled(name, *args).stdout.strip(), output, name)
 
     @unittest.skipUnless(find_compiler(), "no C compiler")
@@ -221,7 +223,7 @@ class RppTests(unittest.TestCase):
 
     NESTED = ("struct Point { x: u64, y: u64 }"
               "struct Box { at: Point, open: bool, tags: [u64] }"
-              "fn main() -> (r: Box) effects {} {"
+              "fn main() -> (r: Box) effects { alloc } {"
               " let mut b = Box { at: Point { y: 2, x: 1 }, open: false, tags: [] };"
               " if b.at.x < b.at.y {"
               "   b = Box { at: b.at, open: true, tags: [b.at.y] }; }"
@@ -294,6 +296,48 @@ class RppTests(unittest.TestCase):
                            ("12a", "Error(2)"), ("", "Error(0)"), ("1 +", "Error(3)")]:
             result = call(functions, "main", [tuple(text.encode())])
             self.assertEqual(show(result), "Answer::" + want, text)
+
+    # b and c both grow from a, and must not see each other's items.
+    FORK = ("fn main() -> (r: u64) effects { alloc, panic } {"
+            " let a: [u64] = push(push([], 1), 2);"
+            " let b = push(a, 10); let c = push(a, 20);"
+            " b[2] * 100 + c[2] }")
+
+    def test_push_never_changes_older_lists(self):
+        self.assertEqual(self.run_main(self.FORK), 1020)
+
+    @unittest.skipUnless(find_compiler(), "no C compiler")
+    def test_compiled_push_never_changes_older_lists(self):
+        functions = parse(self.FORK)
+        self.assertEqual(check(functions), [])
+        with tempfile.TemporaryDirectory() as folder:
+            program = os.path.join(folder, "fork")
+            for suffix, text in zip((".h", ".c"), generate(functions, "fork")):
+                with open(program + suffix, "w", encoding="utf-8") as out:
+                    out.write(text)
+            subprocess.run([find_compiler(), "-std=c11", "-o", program,
+                            program + ".c"], check=True)
+            done = subprocess.run([program], capture_output=True, text=True)
+        self.assertEqual(done.stdout.strip(), "1020")
+
+    def test_list_mistakes(self):
+        for body, effects, message in [
+                ("len(push([1], 2))", "", "needs the alloc effect"),
+                ("let x = 1; len([x])", "", "needs the alloc effect"),
+                ("let x = []; 0", "", "write the type"),
+                ("len(push([true], 2))", "alloc", "expected bool")]:
+            _, errors = load(
+                "fn f() -> (r: u64) effects { %s } { %s }" % (effects, body))
+            self.assertIn(message, errors[0], body)
+
+    def test_tokenizer(self):
+        with open("examples/tokens.rpp", encoding="utf-8") as handle:
+            source = handle.read()
+        self.assertEqual(self.panics(source), [])
+        functions = parse(source)
+        result = call(functions, "main", [tuple(b"12 + x")])
+        self.assertEqual(
+            show(result), "[Token::Number(12), Token::Plus, Token::Unknown(120)]")
 
     def test_proven_programs_never_fail(self):
         """Random programs: whatever is fully proven must run cleanly."""

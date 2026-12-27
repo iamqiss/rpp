@@ -13,7 +13,7 @@
 - [x] 5. A panic-free number parser (its output is tested, not proven)
 - [x] 6a. Structs
 - [x] 6b. Enums and `match`
-- [ ] 6c. Growable memory
+- [x] 6c. Growable lists
 - [ ] 6d. The lexer, written in R++
 - [ ] 6. Self-hosting: rewrite R++ in R++ (needs the steps above)
 

@@ -3,7 +3,7 @@
 An experimental systems language inspired by Anthropic's Rattle. This is an
 independent project, not an Anthropic one.
 
-**Status: early prototype.** A tiny core with `u64`, `bool`, read-only slices, structs, enums, loops, effect checking
+**Status: early prototype.** A tiny core with `u64`, `bool`, lists, structs, enums, loops, effect checking
 and a small prover for linear arithmetic. What it cannot prove is checked at run
 time, and the function has to declare `panic`. It compiles to C. The rules are in
 [docs/SEMANTICS.md](docs/SEMANTICS.md).
@@ -31,6 +31,8 @@ Needs a C compiler (in Termux: `pkg install clang`).
     build/parser 2026
     python -m rpp build examples/calc.rpp
     build/calc "12 + 30 - 2"
+    python -m rpp build examples/tokens.rpp
+    build/tokens "12 + 30 - 2"
 
 ## License
 

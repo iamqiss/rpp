@@ -35,8 +35,8 @@ static void rt_fail(int line, const char *message) {
 struct rt_block { struct rt_block *next; uint64_t data[]; };
 static struct rt_block *rt_blocks;
 
-static inline uint64_t *rt_alloc(size_t count) {
-    struct rt_block *b = malloc(sizeof *b + count * sizeof(uint64_t));
+static inline void *rt_alloc(size_t bytes) {
+    struct rt_block *b = malloc(sizeof *b + bytes);
     if (!b) rt_fail(0, "out of memory");
     b->next = rt_blocks;
     rt_blocks = b;
@@ -84,9 +84,27 @@ static inline rt_num rt_floormod(rt_num a, rt_num b, int line) {
     rt_num r = a % b;
     return r != 0 && (r < 0) != (b < 0) ? r + b : r;
 }
-static inline uint64_t rt_at(rt_slice s, rt_num i, int line) {
+static inline uint64_t rt_index(rt_slice s, rt_num i, int line) {
     if (i < 0 || i >= (rt_num)s.len) rt_fail(line, "index out of bounds");
-    return s.data[(uint64_t)i];
+    return (uint64_t)i;
+}
+/* A buffer that push can grow. Items below "used" never change. */
+struct rt_list { uint64_t used, cap, data[]; };
+/* Append in place only when this list is the longest view of its buffer.
+   Otherwise copy, so that no other list ever sees the new item. */
+static inline rt_slice rt_push(rt_slice s, const void *item, size_t size) {
+    struct rt_list *l = s.list;
+    if (!l || l->used != s.len || l->used == l->cap) {
+        if (s.len > SIZE_MAX / 4 / size) rt_fail(0, "out of memory");
+        uint64_t cap = s.len < 4 ? 8 : s.len * 2;
+        l = rt_alloc(sizeof *l + cap * size);
+        if (s.len) memcpy(l->data, s.data, s.len * size);
+        l->used = s.len;
+        l->cap = cap;
+    }
+    memcpy((unsigned char *)l->data + l->used * size, item, size);
+    l->used++;
+    return (rt_slice){l->data, s.len + 1, l};
 }
 static inline uint64_t rt_fit(rt_num x, int line) {
     if (x < 0 || x > (rt_num)UINT64_MAX) rt_fail(line, "value is outside u64");
@@ -181,7 +199,13 @@ class Writer:
         if kind == "index":
             items = self.expr(node[2], env, spec)
             at = self.expr(node[3], env, spec)
-            read = self.hold(f"rt_at({items.code}, {at.code}, {line})", "u64", spec)
+            position = self.hold(f"rt_index({items.code}, {at.code}, {line})",
+                                 "u64", False)
+            elem = items.kind[1:-1]
+            read = self.hold(f"((const {ctype(elem, False)} *){items.code}.data)"
+                             f"[{position.code}]", elem, False)
+            if spec and elem == "u64":
+                return Value(f"((rt_num){read.code})", elem)
             return read
         if kind == "call":
             return self.call(node, env, spec)
@@ -209,20 +233,24 @@ class Writer:
         return self.number(f"({a.code} {op} {b.code})", line, bound)
 
     def array(self, node, env, spec):
-        _, line, items = node
+        _, line, items, info = node
         if not items:
-            return Value("((rt_slice){0, 0})", "[u64]")
+            return Value("((rt_slice){0, 0, 0})", f"[{info.get('elem', 'u64')}]")
         name = self.name()
         if all(item[0] == "int" for item in items):
+            elem = "u64"
             body = ", ".join(f"UINT64_C({item[2]})" for item in items)
             self.statics.append(f"static const uint64_t {name}[] = {{{body}}};")
         else:
             values = [self.expr(item, env, spec) for item in items]
-            self.emit(f"uint64_t *{name} = rt_alloc({len(items)});")
+            elem = values[0].kind
+            self.emit(f"{ctype(elem, False)} *{name} = "
+                      f"rt_alloc({len(items)} * sizeof *{name});")
             for i, value in enumerate(values):
-                code = f"rt_fit({value.code}, {line})" if spec else value.code
+                fit = spec and elem == "u64"
+                code = f"rt_fit({value.code}, {line})" if fit else value.code
                 self.emit(f"{name}[{i}] = {code};")
-        return Value(f"((rt_slice){{{name}, {len(items)}}})", "[u64]")
+        return Value(f"((rt_slice){{{name}, {len(items)}, 0}})", f"[{elem}]")
 
     def call(self, node, env, spec):
         _, line, name, args = node
@@ -230,6 +258,11 @@ class Writer:
         if name == "len":
             code = f"{values[0].code}.len"
             return Value(f"((rt_num){code})" if spec else code, "u64")
+        if name == "push":
+            items, item = values
+            slot = self.hold(item.code, item.kind, False)
+            return self.hold(f"rt_push({items.code}, &{slot.code}, sizeof {slot.code})",
+                             f"[{item.kind}]", False)
         callee = self.functions[name]
         passed = [f"rt_fit({v.code}, {line})" if spec and v.kind == "u64" else v.code
                   for v in values]
@@ -315,7 +348,7 @@ class Writer:
     def statement(self, node, env, spec):
         kind = node[0]
         if kind == "let":
-            _, _, name, _, expr = node
+            _, _, name, _, expr, _ = node
             value = self.expr(expr, env, spec)
             env[name] = (value.kind, value.bound)
             self.emit(f"{ctype(value.kind, spec)} v_{name} = {value.code};")
@@ -394,8 +427,10 @@ class Writer:
 def ctype(kind, spec):
     if kind == "u64":
         return "rt_num" if spec else "uint64_t"
-    if kind in ("bool", "[u64]"):
-        return "bool" if kind == "bool" else "rt_slice"
+    if kind == "bool":
+        return "bool"
+    if kind.startswith("["):
+        return "rt_slice"
     return f"rpps_{kind}"
 
 
@@ -409,17 +444,20 @@ def find_compiler():
         filter(shutil.which, ("clang", "gcc", "cc")), None)
 
 
-def c_show(code, kind, program):
+def c_show(code, kind, program, depth=0):
     """C statements that print a value the way the interpreter does."""
     if kind == "u64":
         return [f'printf("%" PRIu64, {code});']
     if kind == "bool":
         return [f'fputs({code} ? "true" : "false", stdout);']
-    if kind == "[u64]":
+    if kind.startswith("["):
+        elem, i = kind[1:-1], f"i{depth}"
+        item = f"((const {ctype(elem, False)} *){code}.data)[{i}]"
         return ["putchar('[');",
-                f"for (uint64_t i = 0; i < {code}.len; i++) "
-                f'printf("%s%" PRIu64, i ? ", " : "", {code}.data[i]);',
-                "putchar(']');"]
+                f"for (uint64_t {i} = 0; {i} < {code}.len; {i}++) {{",
+                f'if ({i}) fputs(", ", stdout);',
+                *c_show(item, elem, program, depth + 1),
+                "}", "putchar(']');"]
     if kind in program.enums:
         lines = []
         for i, (variant, payload) in enumerate(program.enums[kind]):
@@ -428,14 +466,14 @@ def c_show(code, kind, program):
             opening = "(" if payload else ""
             lines.append(f'fputs("{kind}::{variant}{opening}", stdout);')
             if payload:
-                lines += c_show(f"{code}.u.p_{variant}", payload, program)
+                lines += c_show(f"{code}.u.p_{variant}", payload, program, depth)
                 lines.append("putchar(')');")
             lines.append("}")
         return lines
     lines = [f'fputs("{kind} {{ ", stdout);']
     for i, (field, type_) in enumerate(program.structs[kind]):
         lines.append(f'fputs("{", " if i else ""}{field}: ", stdout);')
-        lines += c_show(f"{code}.f_{field}", type_, program)
+        lines += c_show(f"{code}.f_{field}", type_, program, depth)
     return lines + ['fputs(" }", stdout);']
 
 
@@ -449,9 +487,9 @@ def c_main(entry, free_all, program):
         lines += [
             'if (argc != 2) { fprintf(stderr, "usage: %s INPUT\\n", argv[0]); return 2; }',
             "size_t n = strlen(argv[1]);",
-            "uint64_t *bytes = rt_alloc(n);",
+            "uint64_t *bytes = rt_alloc(n * sizeof *bytes);",
             "for (size_t i = 0; i < n; i++) bytes[i] = (unsigned char)argv[1][i];",
-            f"{ctype(result, False)} r = rpp_main((rt_slice){{bytes, n}});"]
+            f"{ctype(result, False)} r = rpp_main((rt_slice){{bytes, n, 0}});"]
     else:
         lines += ["(void)argc; (void)argv;",
                   f"{ctype(result, False)} r = rpp_main();"]
@@ -467,7 +505,9 @@ def generate(functions, stem):
     header = [f"#ifndef {guard}", f"#define {guard}",
               "#include <stdbool.h>", "#include <stdint.h>", "",
               "#ifndef RT_SLICE", "#define RT_SLICE",
-              "typedef struct { const uint64_t *data; uint64_t len; } rt_slice;",
+              "struct rt_list;    /* NULL unless push made the list */",
+              "typedef struct { const void *data; uint64_t len; "
+              "struct rt_list *list; } rt_slice;",
               "#endif",
               f"void {free_all}(void);    /* frees every slice R++ allocated */", ""]
     for name in functions.order:

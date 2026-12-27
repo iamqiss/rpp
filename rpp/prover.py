@@ -28,8 +28,19 @@ class Sum:
 
 
 class Slice:
-    def __init__(self, name, length, items=None):
-        self.name, self.length, self.items = name, length, items
+    def __init__(self, name, elem, length, items=None, last=None):
+        self.name, self.elem, self.length = name, elem, length
+        self.items = items    # known contents of a literal
+        self.last = last      # (index, value) that push added
+
+
+def kind_of(value):
+    """The R++ type of a symbolic value."""
+    if isinstance(value, Slice):
+        return f"[{value.elem}]"
+    if isinstance(value, (Record, Sum)):
+        return value.name
+    return "bool" if isinstance(value, tuple) else "u64"
 
 
 def num(value):
@@ -285,8 +296,8 @@ class Prover:
         name = f"s{self.count}"
         if kind == "bool":
             return ("bool", name, True)
-        if kind == "[u64]":
-            return Slice(name, self.symbol("u64"))
+        if kind.startswith("["):
+            return Slice(name, kind[1:-1], self.symbol("u64"))
         value = {name: 1}
         self.facts += [le(num(0), value), le(value, num(MAX))]
         return value
@@ -307,8 +318,14 @@ class Prover:
         if items.items is not None and set(at) <= {""}:
             if 0 <= at.get("", 0) < len(items.items):
                 return items.items[at.get("", 0)]
-        value = self.unknown("at", items.name, frozenset(at.items()))
-        self.facts += [le(num(0), value), le(value, num(MAX))]
+        if items.last and at == items.last[0]:
+            return items.last[1]
+        key = ("at", items.name, frozenset(at.items()))
+        if key not in self.opaque:
+            self.opaque[key] = self.symbol(items.elem)
+        value = self.opaque[key]
+        if isinstance(value, dict):    # a loop may have dropped these facts
+            self.facts += [le(num(0), value), le(value, num(MAX))]
         return value
 
     def clause(self, node, env, path):
@@ -375,7 +392,7 @@ class Prover:
         if isinstance(a, tuple):
             return ("or", ("and", cond, a), ("and", neg(cond), b))
         if isinstance(a, Slice):
-            out = self.symbol("[u64]")
+            out = self.symbol(kind_of(a))
             self.facts += [("or", neg(cond), eq(out.length, a.length)),
                            ("or", cond, eq(out.length, b.length))]
             return out
@@ -389,9 +406,7 @@ class Prover:
         out = dict(env)
         for name in sorted(names & env.keys()):
             old = env[name]
-            out[name] = self.symbol(old.name if isinstance(old, (Record, Sum)) else
-                                    "[u64]" if isinstance(old, Slice) else
-                                    "bool" if isinstance(old, tuple) else "u64")
+            out[name] = self.symbol(kind_of(old))
         return out
 
     def statement(self, node, env, path, spec):
@@ -501,7 +516,14 @@ class Prover:
         if kind == "array":
             items = [self.value(e, env, path, spec) for e in node[2]]
             self.count += 1
-            return Slice(f"s{self.count}", num(len(items)), items)
+            elem = kind_of(items[0]) if items else node[3].get("elem", "u64")
+            return Slice(f"s{self.count}", elem, num(len(items)), items)
+        if kind == "call" and node[2] == "push":
+            items, item = [self.value(a, env, path, spec) for a in node[3]]
+            self.count += 1
+            return Slice(f"s{self.count}", kind_of(item), add(items.length, num(1)),
+                         None if items.items is None else items.items + [item],
+                         (items.length, item))
         if kind == "index":
             items = self.value(node[2], env, path, spec)
             at = self.value(node[3], env, path, spec)

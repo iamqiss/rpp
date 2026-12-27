@@ -1,7 +1,7 @@
 # Core language semantics (informal)
 
 ## Values and evaluation
-- Types are `u64`, `bool`, `[u64]`, structs and enums. Values never change,
+- Types are `u64`, `bool`, lists, structs and enums. Values never change,
   but a variable declared with `let mut` can be given a new one.
 - A name cannot be declared again while it is in scope.
 - Arguments and operands are evaluated left to right. `&&` and `||` skip the
@@ -9,12 +9,17 @@
 - In code, `+ - *` stop the program if the result leaves the `u64` range.
   `/` and `%` stop it on division by zero.
 
-## Slices
-- `[u64]` is a read-only sequence. `[1, 2, 3]` makes one.
-- `"abc"` is shorthand for the slice of its UTF-8 bytes. No escapes yet.
-- `len(s)` is its length and `s[i]` reads an element. Reading outside the
-  slice stops the program, in code and in contracts alike.
-- Slices cannot be changed or compared, so no ownership rules are needed yet.
+## Lists
+- `[T]` is a list of any type. `[1, 2, 3]` makes one, and an empty one needs a
+  type: `let x: [u64] = [];`.
+- `"abc"` is shorthand for the list of its UTF-8 bytes. No escapes yet.
+- `len(s)` is its length and `s[i]` reads an item. Reading outside the list
+  stops the program, in code and in contracts alike.
+- `push(s, item)` is `s` with one more item. `s` itself never changes, so no
+  ownership rules are needed. When it is safe, the item is added in place.
+- `push`, and a list literal with anything but plain numbers, need the `alloc`
+  effect. Contracts cannot do either.
+- The prover tracks lengths, and the items of literals and the last `push`.
 
 ## Structs
 - `struct P { x: u64, ok: bool }`, made with `P { x: 1, ok: true }` and read
@@ -83,8 +88,9 @@ proves anything about `main`, so its `requires` is a check like any other.
   caller must still pass slices whose pointer and length are true.
 - A failed check prints a message and exits the whole program, even when C
   code made the call.
-- Slices that R++ creates live until you call `NAME_free_all()`. Constant ones
+- Lists that R++ creates live until you call `NAME_free_all()`. Constant ones
   are never allocated.
+- A C caller makes a list as `(rt_slice){pointer, length, 0}`.
 - The values returned by `extern` functions are tested against `ensures`.
 
 ## Trusted

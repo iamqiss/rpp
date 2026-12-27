@@ -1,0 +1,57 @@
+// Turns a whole sum into a list of tokens, and can never panic.
+enum Token {
+    Number(u64),
+    Plus,
+    Minus,
+    Unknown(u64),    // a stray byte, or a number too big for u64
+}
+
+fn tokenize(s: [u64]) -> (out: [Token])
+    ensures { len(out) <= len(s) }
+    effects { alloc }
+{
+    let mut tokens: [Token] = [];
+    let mut i = 0;
+    while i < len(s)
+        invariant { i <= len(s) && len(tokens) <= i }
+        decreases { len(s) - i }
+    {
+        let c = s[i];
+        if c >= 48 && c <= 57 {    // a digit
+            let mut n = c - 48;
+            let mut fits = true;
+            let mut j = i + 1;
+            while j < len(s) && s[j] >= 48 && s[j] <= 57
+                invariant { i < j && j <= len(s) }
+                decreases { len(s) - j }
+            {
+                let d = s[j] - 48;
+                if n < 1844674407370955161 || n == 1844674407370955161 && d <= 5 {
+                    n = n * 10 + d;
+                } else {
+                    fits = false;
+                }
+                j = j + 1;
+            }
+            let number = if fits { Token::Number(n) } else { Token::Unknown(c) };
+            tokens = push(tokens, number);
+            i = j;
+        } else {
+            if c == 43 {
+                tokens = push(tokens, Token::Plus);
+            } else if c == 45 {
+                tokens = push(tokens, Token::Minus);
+            } else if c != 32 {    // skip spaces
+                tokens = push(tokens, Token::Unknown(c));
+            }
+            i = i + 1;
+        }
+    }
+    tokens
+}
+
+fn main(input: [u64]) -> (out: [Token])
+    effects { alloc }
+{
+    tokenize(input)
+}

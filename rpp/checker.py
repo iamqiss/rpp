@@ -13,12 +13,33 @@ def has_statements(node):
     return node[0] in ("while", "when", "cases", "assign") or any(map(has_statements, node))
 
 
+def is_constant(items):
+    """Lists of literal numbers live in the program and need no memory."""
+    return all(item[0] == "int" for item in items)
+
+
+def settle(node, type_):
+    """Tell the empty lists inside an expression what they hold."""
+    kind = node[0]
+    if kind == "array" and not node[2]:
+        node[3]["elem"] = type_[1:-1]
+    elif kind == "block" and node[3] is not None:
+        settle(node[3], type_)
+    elif kind == "if":
+        settle(node[3], type_)
+        settle(node[4], type_)
+    elif kind == "match":
+        for arm in node[3]:
+            settle(arm[5], type_)
+
+
 def check(functions):
     """Return a list of error messages. Empty means the program passed."""
     errors, calls = [], {name: set() for name in functions}
 
-    if "len" in functions:
-        errors.append(f"line {functions['len'].line}: len is built in")
+    for builtin in ("len", "push"):
+        if builtin in functions:
+            errors.append(f"line {functions[builtin].line}: {builtin} is built in")
 
     for fn in functions.values():
         try:
@@ -49,6 +70,31 @@ def check_function(fn, functions, called):
     for name in names:
         if name in functions.types:
             raise RppError(fn.line, f"{name} is a type, so it cannot name a value")
+
+    def allocate(line, in_contract):
+        if in_contract:
+            raise RppError(line, "contracts cannot build lists at run time")
+        if "alloc" not in fn.effects:
+            raise RppError(line, f"{fn.name} builds a list at run time, "
+                                 "so it needs the alloc effect")
+
+    def join(line, nodes, kinds):
+        """The one type that all branches of an if or match share."""
+        if not kinds or None in kinds:
+            raise RppError(line, "every branch needs a value")
+        known = next((k for k in kinds if k != "[]"), "[]")
+        for node, kind in zip(nodes, kinds):
+            if kind == "[]" and known.startswith("["):
+                settle(node, known)
+            elif kind != known:
+                raise RppError(node[1], f"expected {known}, found {kind}")
+        return known
+
+    def list_of(node, env, in_contract):
+        kind = infer(node, env, in_contract)
+        if not (kind or "").startswith("["):
+            raise RppError(node[1], f"expected a list, found {kind or 'no value'}")
+        return kind
 
     def infer(node, env, in_contract):
         kind, line = node[0], node[1]
@@ -92,29 +138,34 @@ def check_function(fn, functions, called):
                 expect(payload, variants[variant], env, in_contract)
             return enum
         if kind == "match":
-            kinds = [block(body, inner, set(), in_contract)
-                     for inner, body in arms(node, env, in_contract)]
-            if not kinds or None in kinds or len(set(kinds)) != 1:
-                raise RppError(line, "every arm of this match needs a value "
-                                     "of the same type")
-            return kinds[0]
+            found = arms(node, env, in_contract)
+            kinds = [block(body, inner, set(), in_contract) for inner, body in found]
+            return join(line, [body for _, body in found], kinds)
         if kind == "array":
-            for item in node[2]:
-                expect(item, "u64", env, in_contract)
-            return "[u64]"
+            items = node[2]
+            if not items:
+                return "[]"
+            first = infer(items[0], env, in_contract)
+            if first in (None, "[]"):
+                raise RppError(line, "cannot tell what this list holds")
+            for item in items[1:]:
+                expect(item, first, env, in_contract)
+            if not is_constant(items):
+                allocate(line, in_contract)
+            return f"[{first}]"
         if kind == "index":
-            expect(node[2], "[u64]", env, in_contract)
+            items = list_of(node[2], env, in_contract)
+            if items == "[]":
+                raise RppError(line, "an empty list has nothing to read")
             expect(node[3], "u64", env, in_contract)
-            return "u64"
+            return items[1:-1]
         if kind == "if":
             expect(node[2], "bool", env, in_contract)
             if node[4] is None:
                 raise RppError(line, "this if needs an else with a value")
-            first = infer(node[3], env, in_contract)
-            if first is None:
-                raise RppError(line, "this if needs a value in each branch")
-            expect(node[4], first, env, in_contract)
-            return first
+            branches = [node[3], node[4]]
+            return join(line, branches,
+                        [infer(b, env, in_contract) for b in branches])
         if kind == "binary":
             _, _, op, left, right = node
             if op in ("&&", "||"):
@@ -123,7 +174,7 @@ def check_function(fn, functions, called):
                 return "bool"
             if op in ("==", "!="):
                 kind_of_left = infer(left, env, in_contract)
-                if kind_of_left == "[u64]" or kind_of_left in functions.types:
+                if (kind_of_left or "").startswith("[") or kind_of_left in functions.types:
                     raise RppError(line, "only numbers and bools can be compared")
                 expect(right, kind_of_left, env, in_contract)
                 return "bool"
@@ -135,8 +186,22 @@ def check_function(fn, functions, called):
         if name == "len":
             if len(args) != 1:
                 raise RppError(line, "len takes 1 argument")
-            expect(args[0], "[u64]", env, in_contract)
+            list_of(args[0], env, in_contract)
             return "u64"
+        if name == "push":
+            if len(args) != 2:
+                raise RppError(line, "push takes a list and a value")
+            items = list_of(args[0], env, in_contract)
+            if items == "[]":
+                item = infer(args[1], env, in_contract)
+                if item in (None, "[]"):
+                    raise RppError(line, "cannot tell what this list holds")
+                items = f"[{item}]"
+                settle(args[0], items)
+            else:
+                expect(args[1], items[1:-1], env, in_contract)
+            allocate(line, in_contract)
+            return items
         callee = functions.get(name)
         if callee is None:
             raise RppError(line, f"unknown function {name}")
@@ -155,7 +220,9 @@ def check_function(fn, functions, called):
 
     def expect(node, wanted, env, in_contract):
         got = infer(node, env, in_contract)
-        if got != wanted:
+        if got == "[]" and wanted.startswith("["):
+            settle(node, wanted)
+        elif got != wanted:
             raise RppError(node[1], f"expected {wanted}, found {got or 'no value'}")
 
     def arms(node, env, in_contract):
@@ -200,12 +267,18 @@ def check_function(fn, functions, called):
         if in_contract and (kind != "let" or node[3]):
             raise RppError(line, "contracts can only use a plain let")
         if kind == "let":
-            _, _, name, is_mutable, value = node
+            _, _, name, is_mutable, value, annotation = node
             if name in functions.types:
                 raise RppError(line, f"{name} is a type, so it cannot name a value")
             if name in env:
                 raise RppError(line, f"{name} is already declared")
-            env[name] = infer(value, env, in_contract)
+            if annotation:
+                expect(value, annotation, env, in_contract)
+                env[name] = annotation
+            else:
+                env[name] = infer(value, env, in_contract)
+                if env[name] in (None, "[]"):
+                    raise RppError(line, f"write the type: let {name}: [u64] = ...")
             if is_mutable:
                 mutable.add(name)
         elif kind == "assign":

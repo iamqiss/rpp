@@ -123,9 +123,9 @@ class Parser:
 
     def type_name(self):
         if self.accept("["):
-            self.take("u64")
+            inner = self.type_name()
             self.take("]")
-            return "[u64]"
+            return f"[{inner}]"
         _, name, line = self.take(kind="name")
         if name not in {"u64", "bool"} | self.struct_names | self.enum_names:
             raise RppError(line, f"unknown type {name}")
@@ -138,13 +138,14 @@ class Parser:
 
     def new_type(self):
         _, name, line = self.take(kind="name")
-        if name in self.declared.types or name in ("u64", "bool", "len", "_"):
+        if name in self.declared.types or name in ("u64", "bool", "len", "push", "_"):
             raise RppError(line, f"{name} cannot be declared as a type")
         self.take("{")
         return name, line
 
     def member_type(self, type_, owner, line):
         """Types cannot contain themselves, so members must be older."""
+        type_ = type_.strip("[]")
         used = self.struct_names | self.enum_names
         if type_ in used and type_ not in self.declared.types:
             raise RppError(line, f"declare {type_} before using it in {owner}")
@@ -237,8 +238,9 @@ class Parser:
             if self.accept("let"):
                 mutable = self.accept("mut")
                 name = self.take(kind="name")[1]
+                annotation = self.type_name() if self.accept(":") else None
                 self.take("=")
-                statements.append(("let", at, name, mutable, self.expr()))
+                statements.append(("let", at, name, mutable, self.expr(), annotation))
                 self.take(";")
             elif self.accept("while"):
                 statements.append(self.loop(at))
@@ -340,9 +342,10 @@ class Parser:
         kind, text, line = self.take()
         if kind == "str":    # "ab" is shorthand for [97, 98]
             return ("array", line, [("int", line, byte)
-                                    for byte in text[1:-1].encode("utf-8")])
+                                    for byte in text[1:-1].encode("utf-8")], {})
         if text == "[":
-            return ("array", line, self.items("]"))
+            # The dict receives the element type of an empty list.
+            return ("array", line, self.items("]"), {})
         if kind == "int":
             if int(text) >= 2**64:
                 raise RppError(line, "number does not fit in u64")
