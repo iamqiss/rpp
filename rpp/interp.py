@@ -152,6 +152,11 @@ def evaluate(functions, node, env, spec=False):
         if not 0 <= at < len(items):
             raise RppError(line, f"index {at} out of bounds, length {len(items)}")
         return items[at]
+    if kind == "call" and node[2] == "pop":
+        items = evaluate(functions, node[3][0], env, spec)
+        if not items:
+            raise RppError(line, "pop from an empty list")
+        return items[:-1]
     if kind == "call" and node[2] == "push":
         items, item = [evaluate(functions, a, env, spec) for a in node[3]]
         return items + (item,)

@@ -339,6 +339,48 @@ class RppTests(unittest.TestCase):
         self.assertEqual(
             show(result), "[Token::Number(12), Token::Plus, Token::Unknown(120)]")
 
+    def test_pop_needs_a_non_empty_list(self):
+        head = "fn f(s: [u64]) -> (r: u64) effects { alloc } "
+        self.assertTrue(self.proven(
+            head + "{ if len(s) > 0 { len(pop(s)) } else { 0 } }"))
+        self.assertFalse(self.proven(head + "{ len(pop(s)) }"))
+        with self.assertRaises(RppError):
+            self.run_main(
+                "fn main() -> (r: u64) effects {} { len(pop(pop([1]))) }")
+
+    def test_multiplication_needs_a_real_guard(self):
+        source = ("fn f(a: u64, b: u64) -> (r: u64) effects {} {"
+                  " if %s { a * b } else { 0 } }")
+        limit = "18446744073709551615 / b"
+        self.assertTrue(self.proven(source % f"b == 0 || a <= {limit}"))
+        self.assertTrue(self.proven(source % "a < 4294967296 && b < 4294967296"))
+        self.assertFalse(self.proven(source % f"b == 0 || a <= {limit} + 1"))
+        self.assertFalse(self.proven(source % "a < 4294967296 || b < 4294967296"))
+
+    @unittest.skipUnless(find_compiler(), "no C compiler")
+    def test_compiled_stack_reuse_keeps_other_lists(self):
+        source = (
+            "fn main() -> (r: u64) effects { alloc, panic } {"
+            " let mut own: [u64] = []; let mut seen: [u64] = [];"
+            " own = push(own, 1); own = pop(own); own = push(own, 7);"
+            " seen = push(seen, 2); let before = seen;"
+            " seen = pop(seen); seen = push(seen, 9);"
+            " own[0] * 100 + before[0] * 10 + seen[0] }")
+        functions = parse(source)
+        self.assertEqual(check(functions), [])
+        self.assertEqual(self.run_main(source), 729)
+        with tempfile.TemporaryDirectory() as folder:
+            program = os.path.join(folder, "stack")
+            for suffix, text in zip((".h", ".c"), generate(functions, "stack")):
+                with open(program + suffix, "w", encoding="utf-8") as out:
+                    out.write(text)
+            self.assertIn("v_own.list->used", text)
+            self.assertNotIn("v_seen.list->used", text)
+            subprocess.run([find_compiler(), "-std=c11", "-o", program,
+                            program + ".c"], check=True)
+            done = subprocess.run([program], capture_output=True, text=True)
+        self.assertEqual(done.stdout.strip(), "729")
+
     def test_proven_programs_never_fail(self):
         """Random programs: whatever is fully proven must run cleanly."""
         rng = random.Random(1)

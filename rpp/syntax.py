@@ -138,7 +138,7 @@ class Parser:
 
     def new_type(self):
         _, name, line = self.take(kind="name")
-        if name in self.declared.types or name in ("u64", "bool", "len", "push", "_"):
+        if name in self.declared.types or name in ("u64", "bool", "len", "push", "pop", "_"):
             raise RppError(line, f"{name} cannot be declared as a type")
         self.take("{")
         return name, line

@@ -17,6 +17,9 @@
   stops the program, in code and in contracts alike.
 - `push(s, item)` is `s` with one more item. `s` itself never changes, so no
   ownership rules are needed. When it is safe, the item is added in place.
+- `pop(s)` is `s` without its last item. `s` must not be empty.
+- A list that only one variable ever sees can reuse popped space in compiled
+  code. Otherwise a `push` after a `pop` copies the list.
 - `push`, and a list literal with anything but plain numbers, need the `alloc`
   effect. Contracts cannot do either.
 - The prover tracks lengths, and the items of literals and the last `push`.
@@ -62,9 +65,12 @@
 - A proof may use the `ensures` of a called function, because that was either
   proven or is tested before the call returns.
 - The `ensures` of an `extern` function is assumed, never verified.
-- The prover handles linear arithmetic. It does not reason about products of
-  two unknowns, `/` or `%`, and it never marks a contract as proven if it
-  calls a function or divides by anything but a nonzero number.
+- The prover handles linear arithmetic. Apart from the case below, it does
+  not reason about products of two unknowns, `/` or `%`. It never marks a
+  contract as proven if it calls a function or divides by anything but a
+  nonzero number.
+- `a * b` with two unknowns is proven to fit only when both are below
+  4294967296, or after `b == 0 || a <= 18446744073709551615 / b`.
 
 ## Panic
 - A function with any check that is not proven must declare `panic`. This

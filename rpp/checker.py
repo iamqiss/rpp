@@ -37,7 +37,7 @@ def check(functions):
     """Return a list of error messages. Empty means the program passed."""
     errors, calls = [], {name: set() for name in functions}
 
-    for builtin in ("len", "push"):
+    for builtin in ("len", "push", "pop"):
         if builtin in functions:
             errors.append(f"line {functions[builtin].line}: {builtin} is built in")
 
@@ -188,6 +188,13 @@ def check_function(fn, functions, called):
                 raise RppError(line, "len takes 1 argument")
             list_of(args[0], env, in_contract)
             return "u64"
+        if name == "pop":
+            if len(args) != 1:
+                raise RppError(line, "pop takes 1 list")
+            items = list_of(args[0], env, in_contract)
+            if items == "[]":
+                raise RppError(line, "an empty list has nothing to remove")
+            return items
         if name == "push":
             if len(args) != 2:
                 raise RppError(line, "push takes a list and a value")

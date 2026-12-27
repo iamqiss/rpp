@@ -1,0 +1,251 @@
+// Parses + - * / and parentheses into a tree, then works out its value.
+// The tree is a list in which every node comes after its children.
+// There is no recursion, so deeply nested input cannot overflow the stack.
+enum Op { Add, Sub, Mul, Div }
+
+enum Node {
+    Number(u64),
+    Name(u64),    // where the name starts
+    Apply(Op),
+}
+
+enum Pending {    // waiting for what comes after it
+    Open(u64),    // a ( and where it is
+    Apply(Op),
+}
+
+enum Value {
+    Is(u64),
+    Unknown,       // the tree has names in it
+    Impossible,    // too big, below zero, or divided by zero
+}
+
+struct Tree {
+    nodes: [Node],
+    value: Value,
+}
+
+enum Output {
+    Tree(Tree),
+    Error(u64),    // where it went wrong
+}
+
+fn is_digit(c: u64) -> (yes: bool)
+    effects {}
+{
+    c >= 48 && c <= 57
+}
+
+fn is_letter(c: u64) -> (yes: bool)
+    effects {}
+{
+    c >= 65 && c <= 90 || c >= 97 && c <= 122
+}
+
+// How tightly an operator holds its two sides.
+fn strength(op: Op) -> (level: u64)
+    effects {}
+{
+    match op { Op::Add => 1, Op::Sub => 1, Op::Mul => 2, Op::Div => 2 }
+}
+
+fn apply(op: Op, a: u64, b: u64) -> (out: Value)
+    effects {}
+{
+    let max = 18446744073709551615;
+    match op {
+        Op::Add => if a <= max - b { Value::Is(a + b) } else { Value::Impossible },
+        Op::Sub => if b <= a { Value::Is(a - b) } else { Value::Impossible },
+        Op::Mul => if b == 0 || a <= max / b { Value::Is(a * b) } else { Value::Impossible },
+        Op::Div => if b == 0 { Value::Impossible } else { Value::Is(a / b) },
+    }
+}
+
+fn evaluate(nodes: [Node]) -> (out: Value)
+    effects { alloc }
+{
+    let mut stack: [u64] = [];
+    let mut i = 0;
+    let mut named = false;
+    let mut failed = false;
+    while i < len(nodes)
+        invariant { i <= len(nodes) }
+        decreases { len(nodes) - i }
+    {
+        match nodes[i] {
+            Node::Number(n) => { stack = push(stack, n); }
+            Node::Name(_) => {
+                named = true;
+                stack = push(stack, 0);
+            }
+            Node::Apply(op) => {
+                if len(stack) >= 2 {
+                    let b = stack[len(stack) - 1];
+                    stack = pop(stack);
+                    let a = stack[len(stack) - 1];
+                    stack = pop(stack);
+                    match apply(op, a, b) {
+                        Value::Is(v) => { stack = push(stack, v); }
+                        _ => {
+                            failed = true;
+                            stack = push(stack, 0);
+                        }
+                    }
+                } else {
+                    failed = true;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    if named {
+        Value::Unknown
+    } else if failed || len(stack) != 1 {
+        Value::Impossible
+    } else {
+        Value::Is(stack[0])
+    }
+}
+
+fn parse(s: [u64]) -> (out: Output)
+    effects { alloc }
+{
+    let mut nodes: [Node] = [];
+    let mut pending: [Pending] = [];
+    let mut i = 0;
+    let mut operand = true;    // is a number, name or ( due next?
+    let mut bad = false;
+    let mut problem = 0;
+    while i < len(s) && !bad
+        invariant { i <= len(s) }
+        decreases { len(s) - i }
+    {
+        let c = s[i];
+        let start = i;
+        i = i + 1;
+        if c >= 48 && c <= 57 {
+            let mut n = c - 48;
+            let mut fits = true;
+            while i < len(s) && s[i] >= 48 && s[i] <= 57
+                invariant { start < i && i <= len(s) }
+                decreases { len(s) - i }
+            {
+                let d = s[i] - 48;
+                if n < 1844674407370955161 || n == 1844674407370955161 && d <= 5 {
+                    n = n * 10 + d;
+                } else {
+                    fits = false;
+                }
+                i = i + 1;
+            }
+            if !operand || !fits {
+                bad = true;
+                problem = start;
+            }
+            nodes = push(nodes, Node::Number(n));
+            operand = false;
+        } else if is_letter(c) {
+            while i < len(s) && (is_letter(s[i]) || is_digit(s[i]))
+                invariant { start < i && i <= len(s) }
+                decreases { len(s) - i }
+            {
+                i = i + 1;
+            }
+            if !operand {
+                bad = true;
+                problem = start;
+            }
+            nodes = push(nodes, Node::Name(start));
+            operand = false;
+        } else if c == 40 {    // (
+            if !operand {
+                bad = true;
+                problem = start;
+            }
+            pending = push(pending, Pending::Open(start));
+        } else if c == 41 {    // )
+            if operand {
+                bad = true;
+                problem = start;
+            }
+            // Finish everything back to the matching (.
+            let mut found = false;
+            while len(pending) > 0 && !found
+                decreases { len(pending) }
+            {
+                match pending[len(pending) - 1] {
+                    Pending::Apply(op) => { nodes = push(nodes, Node::Apply(op)); }
+                    Pending::Open(_) => { found = true; }
+                }
+                pending = pop(pending);
+            }
+            if !found {
+                bad = true;
+                problem = start;
+            }
+        } else if c == 43 || c == 45 || c == 42 || c == 47 {    // + - * /
+            if operand {
+                bad = true;
+                problem = start;
+            }
+            let op = if c == 43 {
+                Op::Add
+            } else if c == 45 {
+                Op::Sub
+            } else if c == 42 {
+                Op::Mul
+            } else {
+                Op::Div
+            };
+            // Operators holding at least as tightly are finished first.
+            let mut waiting = true;
+            while len(pending) > 0 && waiting
+                decreases { len(pending) + (if waiting { 1 } else { 0 }) }
+            {
+                match pending[len(pending) - 1] {
+                    Pending::Apply(top) => {
+                        if strength(top) >= strength(op) {
+                            nodes = push(nodes, Node::Apply(top));
+                            pending = pop(pending);
+                        } else {
+                            waiting = false;
+                        }
+                    }
+                    Pending::Open(_) => { waiting = false; }
+                }
+            }
+            pending = push(pending, Pending::Apply(op));
+            operand = true;
+        } else if c != 32 {    // anything but a space
+            bad = true;
+            problem = start;
+        }
+    }
+    if !bad && operand {
+        bad = true;
+        problem = len(s);
+    }
+    while len(pending) > 0
+        decreases { len(pending) }
+    {
+        match pending[len(pending) - 1] {
+            Pending::Apply(op) => { nodes = push(nodes, Node::Apply(op)); }
+            Pending::Open(at) => {
+                bad = true;
+                problem = at;
+            }
+        }
+        pending = pop(pending);
+    }
+    if bad {
+        Output::Error(problem)
+    } else {
+        Output::Tree(Tree { nodes: nodes, value: evaluate(nodes) })
+    }
+}
+
+fn main(input: [u64]) -> (out: Output)
+    effects { alloc }
+{
+    parse(input)
+}

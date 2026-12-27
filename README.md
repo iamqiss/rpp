@@ -41,6 +41,12 @@ The first piece of R++ written in R++ is its lexer. It can lex itself:
     python -m rpp build examples/lexer.rpp
     build/lexer "$(cat examples/lexer.rpp)"
 
+Next is an expression parser. It has no recursion, so it can take input nested
+far deeper than Python's own parser accepts:
+
+    python -m rpp build examples/tree.rpp
+    build/tree "(1 + 2) * 3"
+
 ## License
 
 [MIT](LICENSE)

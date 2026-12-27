@@ -347,6 +347,24 @@ class Prover:
         goal = self.clause(node, env, path)
         self.oblige(goal, path, line, what, may_trap(node))
 
+    def product_fits(self, a, b, path):
+        """a * b, both unknown, is shown to fit only through a known guard:
+        both below 2^32, or one no bigger than MAX / the other."""
+        def holds(goal):
+            return prove(self.facts, goal, path)
+
+        if not holds(("and", le(num(0), a), le(num(0), b))):
+            return False
+        half = num(2**32 - 1)
+        if holds(("and", le(a, half), le(b, half))):
+            return True
+        for x, y in ((a, b), (b, a)):
+            limit = self.unknown("/", frozenset(num(MAX).items()),
+                                 frozenset(y.items()))
+            if holds(("or", eq(y, num(0)), le(x, limit))):
+                return True
+        return False
+
     def function(self, fn):
         self.facts, self.opaque, self.current = [], {}, fn.name
         env = {name: self.symbol(kind) for name, kind in fn.params}
@@ -525,6 +543,17 @@ class Prover:
             self.count += 1
             elem = kind_of(items[0]) if items else node[3].get("elem", "u64")
             return Slice(f"s{self.count}", elem, num(len(items)), items)
+        if kind == "call" and node[2] == "pop":
+            items = self.value(node[3][0], env, path, spec)
+            filled = lt(num(0), items.length)
+            if spec:
+                self.traps.append(("or", neg(path), filled))
+            else:
+                self.oblige(filled, path, line, "pop from an empty list")
+            # Same name: the items that are left are the very same ones.
+            return Slice(items.name, items.elem, add(items.length, num(1), -1),
+                         None if items.items is None else items.items[:-1],
+                         items.last)
         if kind == "call" and node[2] == "push":
             items, item = [self.value(a, env, path, spec) for a in node[3]]
             self.count += 1
@@ -592,6 +621,9 @@ class Prover:
         if not spec:
             if op in ("/", "%"):
                 self.oblige(neg(eq(b, {})), path, line, "division by zero")
+            elif op == "*" and any(a) and any(b):
+                self.results.append((self.product_fits(a, b, path), line,
+                                     "overflow in *", self.current))
             else:
                 self.oblige(("and", le({}, out), le(out, num(MAX))), path, line,
                             f"overflow in {op}")

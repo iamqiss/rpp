@@ -88,7 +88,13 @@ static inline uint64_t rt_index(rt_slice s, rt_num i, int line) {
     if (i < 0 || i >= (rt_num)s.len) rt_fail(line, "index out of bounds");
     return (uint64_t)i;
 }
-/* A buffer that push can grow. Items below "used" never change. */
+static inline rt_slice rt_pop(rt_slice s, int line) {
+    if (!s.len) rt_fail(line, "pop from an empty list");
+    s.len--;    /* the items stay, so a later push has to copy */
+    return s;
+}
+/* A buffer that push can grow. Items below "used" are not overwritten
+   while any other list might see them. */
 struct rt_list { uint64_t used, cap, data[]; };
 /* Append in place only when this list is the longest view of its buffer.
    Otherwise copy, so that no other list ever sees the new item. */
@@ -113,6 +119,52 @@ static inline uint64_t rt_fit(rt_num x, int line) {
 """
 
 
+def private_lists(body):
+    """Names of lists that only their own variable can ever see.
+
+    Such a list starts empty, and is only indexed, measured, or replaced by
+    its own push or pop. No other list can share its buffer, so push may
+    write over popped items instead of copying.
+    """
+    made, shared = set(), set()
+
+    def is_var(node):
+        return isinstance(node, tuple) and node[0] == "var"
+
+    def walk(node):
+        if isinstance(node, list):
+            for child in node:
+                walk(child)
+            return
+        if not isinstance(node, tuple) or not node:
+            return
+        kind = node[0]
+        if kind == "var":
+            shared.add(node[2])    # the whole list is handed to someone
+        elif kind == "let":
+            _, _, name, mutable, value, _ = node
+            empty = value[0] == "array" and not value[2]
+            (made if mutable and empty else shared).add(name)
+            walk(value)
+        elif kind == "assign":
+            _, _, name, value = node
+            own = (value[0] == "call" and value[2] in ("push", "pop")
+                   and is_var(value[3][0]) and value[3][0][2] == name)
+            if own:
+                walk(value[3][1:])
+            else:
+                shared.add(name)
+                walk(value)
+        elif kind == "index" and is_var(node[2]):
+            walk(node[3])
+        elif not (kind == "call" and node[2] == "len" and is_var(node[3][0])):
+            for child in node[1:]:
+                walk(child)
+
+    walk(body)
+    return made - shared
+
+
 class Value:
     def __init__(self, code, kind, bound=U64):
         self.code, self.kind, self.bound = code, kind, bound
@@ -122,6 +174,7 @@ class Writer:
     def __init__(self, functions):
         self.functions = functions
         self.lines, self.statics, self.count = [], [], 0
+        self.private = set()
 
     def emit(self, line):
         self.lines.append(line)
@@ -258,6 +311,9 @@ class Writer:
         if name == "len":
             code = f"{values[0].code}.len"
             return Value(f"((rt_num){code})" if spec else code, "u64")
+        if name == "pop":
+            return self.hold(f"rt_pop({values[0].code}, {line})", values[0].kind,
+                             False)
         if name == "push":
             items, item = values
             slot = self.hold(item.code, item.kind, False)
@@ -354,6 +410,9 @@ class Writer:
             self.emit(f"{ctype(value.kind, spec)} v_{name} = {value.code};")
         elif kind == "assign":
             _, _, name, expr = node
+            if name in self.private and expr[2] == "push":
+                # Nothing else sees this buffer, so the slot is free to reuse.
+                self.emit(f"if (v_{name}.list) v_{name}.list->used = v_{name}.len;")
             value = self.expr(expr, env, spec)
             self.emit(f"v_{name} = {value.code};")
         elif kind == "when":
@@ -401,6 +460,7 @@ class Writer:
         self.emit("}")
 
     def function(self, fn):
+        self.private = private_lists(fn.body)
         env = {name: (kind, U64) for name, kind in fn.params}
         result_name, result_kind = fn.result
         self.emit(signature(fn) + " {")
