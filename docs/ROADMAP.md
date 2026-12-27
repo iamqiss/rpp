@@ -14,7 +14,8 @@
 - [x] 6a. Structs
 - [x] 6b. Enums and `match`
 - [x] 6c. Growable lists
-- [ ] 6d. The lexer, written in R++
+- [x] 6d. The lexer, written in R++
+- [ ] 6e. The parser, written in R++, with the tree stored in a list
 - [ ] 6. Self-hosting: rewrite R++ in R++ (needs the steps above)
 
 Later: the bare-metal profile, then the hosted profile.

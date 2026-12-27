@@ -229,6 +229,8 @@ def prove(facts, goal, path=TRUE):
     path, goal = simplify(path), simplify(goal)
     if path == FALSE or goal == TRUE:
         return True
+    if goal[0] == "and":    # smaller questions are far cheaper to answer
+        return all(prove(facts, part, path) for part in goal[1:])
     question = [path, simplify(neg(goal))]
     pool = []
     for fact in map(simplify, facts):
@@ -236,6 +238,10 @@ def prove(facts, goal, path=TRUE):
     if FALSE in pool:
         return True
     wanted = symbols(question[0]) | symbols(question[1])
+    # Most checks follow from plain facts alone, with no cases to work through.
+    plain = [f for f in pool if f[0] != "or"]
+    if refute(question + [f for f in plain if symbols(f) & wanted], [20]):
+        return True
     used = []
     while True:
         near = [f for f in pool if symbols(f) & wanted]
@@ -426,11 +432,12 @@ class Prover:
                 env[name] = self.merge(cond, a[name], b[name])
         elif kind == "cases":
             found = self.arms(node, env, path, spec)
-            for name in env:
-                value = found[-1][1][name]
-                for cond, inner, _ in reversed(found[:-1]):
-                    value = self.merge(cond, inner[name], value)
-                env[name] = value
+            for name, before in list(env.items()):
+                # The arms exclude each other, so only those that assigned
+                # the name need to take part in its new value.
+                for cond, inner, _ in found:
+                    if inner[name] is not before:
+                        env[name] = self.merge(cond, inner[name], env[name])
         else:
             self.loop(node, env, path)
 

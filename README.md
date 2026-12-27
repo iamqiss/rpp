@@ -34,6 +34,13 @@ Needs a C compiler (in Termux: `pkg install clang`).
     python -m rpp build examples/tokens.rpp
     build/tokens "12 + 30 - 2"
 
+## Self-hosting
+
+The first piece of R++ written in R++ is its lexer. It can lex itself:
+
+    python -m rpp build examples/lexer.rpp
+    build/lexer "$(cat examples/lexer.rpp)"
+
 ## License
 
 [MIT](LICENSE)
