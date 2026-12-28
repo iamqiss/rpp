@@ -1,15 +1,22 @@
 """The lexer written in R++ must agree with the Python lexer."""
 import ast
 import glob
+import os
 import random
+import subprocess
+import tempfile
 import unittest
 
+from rpp.cgen import find_compiler, generate
 from rpp.checker import check
 from rpp.interp import call, show
 from rpp.prover import panic_errors, verify
 from rpp.syntax import RppError, lex, parse
 from tools.outline import load as load_outline
 from tools.outline import outline
+from tools.parse import build, parse_with_rpp
+from tools.parse import load as load_parser
+from tools.pytree import declarations
 
 KINDS = {"Keyword": "kw", "Word": "name", "Number": "int",
          "Text": "str", "Symbol": "op"}
@@ -162,6 +169,68 @@ class OutlineTests(unittest.TestCase):
         for source in ["fn f( ", "struct P { x: u64", "}", "fn"]:
             with self.assertRaises(ValueError, msg=source):
                 outline(self.reader, source)
+
+
+# Prints every node of the tree, so it can be compared with Python's.
+DRIVER = r"""#include <stdio.h>
+#include <stdlib.h>
+#include "selfparser.h"
+int main(int argc, char **argv) {
+    static uint64_t bytes[1 << 20];
+    FILE *file = fopen(argv[1], "rb");
+    size_t n = 0;
+    for (int c; file && (c = fgetc(file)) != EOF;) bytes[n++] = (uint64_t)c;
+    rpps_Output out = rpp_parse_program((rt_slice){bytes, n, 0});
+    if (out.tag != rppv_Output__Tree) return 1;
+    const rpps_Node *node = out.u.p_Tree.data;
+    for (uint64_t i = 0; i < out.u.p_Tree.len; i++)
+        printf("%d %d %d %d\n", (int)node[i].f_kind.tag, (int)node[i].f_from,
+               (int)node[i].f_to, (int)node[i].f_count);
+    return 0;
+}
+"""
+
+
+class FullParserTests(unittest.TestCase):
+    """The parser written in R++ must build the same trees as Python's."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.parser = load_parser()
+
+    def test_it_is_panic_free_and_always_ends(self):
+        self.assertEqual(panic_errors(self.parser, verify(self.parser)), [])
+
+    def test_interpreted(self):
+        for path in ["examples/bank.rpp", "examples/loops.rpp"]:
+            source = read(path)
+            self.assertEqual(sorted(parse_with_rpp(self.parser, source)),
+                             sorted(declarations(source)), path)
+        for source in ["fn f( ", "fn f() -> (r: u64) effects {} { 1 < 2 < 3 }"]:
+            with self.assertRaises(ValueError, msg=source):
+                parse_with_rpp(self.parser, source)
+
+    @unittest.skipUnless(find_compiler(), "no C compiler")
+    def test_compiled_reads_every_example_including_itself(self):
+        kinds = [name for name, _ in self.parser.enums["Kind"]]
+        with tempfile.TemporaryDirectory() as folder:
+            program = os.path.join(folder, "selfparser")
+            texts = [*generate(self.parser, "selfparser"), DRIVER]
+            for suffix, text in zip((".h", ".c", "_driver.c"), texts):
+                with open(program + suffix, "w", encoding="utf-8") as out:
+                    out.write(text)
+            subprocess.run([find_compiler(), "-std=c11", "-DRPP_NO_MAIN",
+                            "-o", program, program + ".c",
+                            program + "_driver.c"], check=True)
+            for path in glob.glob("examples/*.rpp"):
+                done = subprocess.run([program, path], capture_output=True,
+                                      text=True, check=True)
+                nodes = [(kinds[int(k)], int(a), int(b), int(c)) for k, a, b, c
+                         in map(str.split, done.stdout.splitlines())]
+                with open(path, "rb") as handle:
+                    data = handle.read()
+                self.assertEqual(sorted(build(nodes, data)),
+                                 sorted(declarations(data.decode())), path)
 
 
 if __name__ == "__main__":

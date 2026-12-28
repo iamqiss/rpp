@@ -36,7 +36,14 @@ Needs a C compiler (in Termux: `pkg install clang`).
 
 ## Self-hosting
 
-The first piece of R++ written in R++ is its lexer. It can lex itself:
+The lexer and the parser are now written in R++ too. The parser builds the same
+trees as the Python one, including for its own source:
+
+    python -m rpp build examples/selfparser.rpp
+    build/selfparser "$(cat examples/selfparser.rpp)"
+    python tools/parse.py examples/bank.rpp    # print a tree
+
+The lexer can lex itself:
 
     python -m rpp build examples/lexer.rpp
     build/lexer "$(cat examples/lexer.rpp)"

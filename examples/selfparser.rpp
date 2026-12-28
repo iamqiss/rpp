@@ -1,0 +1,1253 @@
+// The R++ parser, written in R++. It builds a syntax tree kept in a list, in
+// which every node comes right after its `count` children. Its recursion is
+// proven to end, nesting is limited to 200 levels, and nothing can panic.
+
+enum Kind {
+    Int, Text, Bool, Var, Not, Binary, Call, Array, Index, Field, Struct, Init,
+    Variant, Name, Match, Cases, Arm, If, When, Block, ValueBlock,
+    Let, LetMut, Assign, While, Invariant, Decreases, Type,
+    StructDecl, FieldDecl, EnumDecl, VariantDecl,
+    Function, Extern, Param, Result, Requires, Ensures, Effects,
+}
+
+struct Node { kind: Kind, from: u64, to: u64, count: u64 }
+
+// Token codes. A symbol of one byte is that byte: ( is 40 and so on.
+//   1 name    2 number    3 string    4 struct name    5 _
+//   300 fn        301 extern    302 struct     303 enum      304 let
+//   305 mut       306 if        307 else       308 while     309 match
+//   310 true      311 false     312 requires   313 ensures   314 effects
+//   315 invariant               316 decreases
+//   400 ::   401 ->   402 =>   403 ==   404 !=   405 <=   406 >=
+//   407 &&   408 ||
+struct Token { code: u64, from: u64, to: u64 }
+
+// What a parsing function returns. `unit` means "this has no value".
+struct Parsed { ok: bool, next: u64, nodes: [Node], unit: bool }
+
+struct Items { ok: bool, next: u64, nodes: [Node], count: u64 }
+
+struct Step { ok: bool, next: u64 }
+
+enum Output { Tree([Node]), Error(u64) }
+
+struct Report { ok: bool, items: u64, nodes: u64, error_at: u64 }
+
+// ---- tokens
+
+fn is_digit(c: u64) -> (yes: bool)
+    effects {}
+{
+    c >= 48 && c <= 57
+}
+
+fn is_letter(c: u64) -> (yes: bool)
+    effects {}
+{
+    c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 95
+}
+
+// Do the two stretches of the source hold the same bytes?
+fn same_text(s: [u64], a: u64, b: u64, c: u64, d: u64) -> (yes: bool)
+    effects {}
+{
+    if a <= b && b <= len(s) && c <= d && d <= len(s) && b - a == d - c {
+        let mut i = 0;
+        let mut same = true;
+        while i < b - a && same
+            invariant { i <= b - a }
+            decreases { b - a - i }
+        {
+            if s[a + i] != s[c + i] { same = false; }
+            i = i + 1;
+        }
+        same
+    } else {
+        false
+    }
+}
+
+fn spells(s: [u64], from: u64, to: u64, word: [u64]) -> (yes: bool)
+    effects {}
+{
+    if from <= to && to <= len(s) && to - from == len(word) {
+        let mut i = 0;
+        let mut same = true;
+        while i < len(word) && same
+            invariant { i <= len(word) }
+            decreases { len(word) - i }
+        {
+            if s[from + i] != word[i] { same = false; }
+            i = i + 1;
+        }
+        same
+    } else {
+        false
+    }
+}
+
+fn keyword(s: [u64], a: u64, b: u64) -> (code: u64)
+    effects {}
+{
+    if spells(s, a, b, "fn") { 300 }
+    else if spells(s, a, b, "extern") { 301 }
+    else if spells(s, a, b, "struct") { 302 }
+    else if spells(s, a, b, "enum") { 303 }
+    else if spells(s, a, b, "let") { 304 }
+    else if spells(s, a, b, "mut") { 305 }
+    else if spells(s, a, b, "if") { 306 }
+    else if spells(s, a, b, "else") { 307 }
+    else if spells(s, a, b, "while") { 308 }
+    else if spells(s, a, b, "match") { 309 }
+    else if spells(s, a, b, "true") { 310 }
+    else if spells(s, a, b, "false") { 311 }
+    else if spells(s, a, b, "requires") { 312 }
+    else if spells(s, a, b, "ensures") { 313 }
+    else if spells(s, a, b, "effects") { 314 }
+    else if spells(s, a, b, "invariant") { 315 }
+    else if spells(s, a, b, "decreases") { 316 }
+    else if spells(s, a, b, "_") { 5 }
+    else { 1 }
+}
+
+// The code for two bytes that make one symbol, or 0.
+fn pair(a: u64, b: u64) -> (code: u64)
+    effects {}
+{
+    if a == 58 && b == 58 { 400 }
+    else if a == 45 && b == 62 { 401 }
+    else if a == 61 && b == 62 { 402 }
+    else if a == 61 && b == 61 { 403 }
+    else if a == 33 && b == 61 { 404 }
+    else if a == 60 && b == 61 { 405 }
+    else if a == 62 && b == 61 { 406 }
+    else if a == 38 && b == 38 { 407 }
+    else if a == 124 && b == 124 { 408 }
+    else { 0 }
+}
+
+fn lex(s: [u64]) -> (out: [Token])
+    effects { alloc }
+{
+    let mut tokens: [Token] = [];
+    let mut i = 0;
+    while i < len(s)
+        invariant { i <= len(s) }
+        decreases { len(s) - i }
+    {
+        let c = s[i];
+        let start = i;
+        i = i + 1;
+        let d = if i < len(s) { s[i] } else { 0 };
+        if c == 47 && d == 47 {    // comment
+            while i < len(s) && s[i] != 10
+                invariant { start < i && i <= len(s) }
+                decreases { len(s) - i }
+            {
+                i = i + 1;
+            }
+        } else if is_letter(c) {
+            while i < len(s) && (is_letter(s[i]) || is_digit(s[i]))
+                invariant { start < i && i <= len(s) }
+                decreases { len(s) - i }
+            {
+                i = i + 1;
+            }
+            tokens = push(tokens, Token { code: keyword(s, start, i), from: start, to: i });
+        } else if is_digit(c) {
+            while i < len(s) && is_digit(s[i])
+                invariant { start < i && i <= len(s) }
+                decreases { len(s) - i }
+            {
+                i = i + 1;
+            }
+            tokens = push(tokens, Token { code: 2, from: start, to: i });
+        } else if c == 34 {    // a string, which has no escapes
+            while i < len(s) && s[i] != 34 && s[i] != 92 && s[i] != 10
+                invariant { start < i && i <= len(s) }
+                decreases { len(s) - i }
+            {
+                i = i + 1;
+            }
+            let mut code = 0;
+            if i < len(s) && s[i] == 34 {
+                i = i + 1;
+                code = 3;
+            }
+            tokens = push(tokens, Token { code: code, from: start, to: i });
+        } else if pair(c, d) > 0 && i < len(s) {
+            i = i + 1;
+            tokens = push(tokens, Token { code: pair(c, d), from: start, to: i });
+        } else if c != 32 && c != 10 && c != 9 && c != 13 {
+            let code = if c < 32 { 0 } else { c };
+            tokens = push(tokens, Token { code: code, from: start, to: i });
+        }
+    }
+    tokens
+}
+
+// `Name {` is a struct literal only for a struct, so mark their names.
+fn mark_structs(s: [u64], tokens: [Token]) -> (out: [Token])
+    effects { alloc }
+{
+    let mut names: [Token] = [];
+    let mut i = 0;
+    while i < len(tokens)
+        invariant { i <= len(tokens) }
+        decreases { len(tokens) - i }
+    {
+        if tokens[i].code == 302 && i + 1 < len(tokens) {
+            names = push(names, tokens[i + 1]);
+        }
+        i = i + 1;
+    }
+    let mut marked: [Token] = [];
+    let mut j = 0;
+    while j < len(tokens)
+        invariant { j <= len(tokens) && len(marked) == j }
+        decreases { len(tokens) - j }
+    {
+        let token = tokens[j];
+        let mut code = token.code;
+        if code == 1 {
+            let mut k = 0;
+            while k < len(names)
+                invariant { k <= len(names) }
+                decreases { len(names) - k }
+            {
+                let name = names[k];
+                if same_text(s, token.from, token.to, name.from, name.to) { code = 4; }
+                k = k + 1;
+            }
+        }
+        marked = push(marked, Token { code: code, from: token.from, to: token.to });
+        j = j + 1;
+    }
+    marked
+}
+
+// ---- small steps
+
+fn peek(t: [Token], at: u64) -> (code: u64)
+    ensures { code == 0 || at < len(t) }
+    effects {}
+{
+    if at < len(t) { t[at].code } else { 0 }
+}
+
+fn expect(t: [Token], at: u64, code: u64) -> (out: Step)
+    requires { at <= len(t) }
+    ensures { at <= out.next && out.next <= len(t) }
+    ensures { !out.ok || at < out.next }
+    effects {}
+{
+    if at < len(t) && t[at].code == code {
+        Step { ok: true, next: at + 1 }
+    } else {
+        Step { ok: false, next: at }
+    }
+}
+
+fn is_name(code: u64) -> (yes: bool)
+    effects {}
+{
+    code == 1 || code == 4 || code == 5
+}
+
+fn name_at(t: [Token], at: u64) -> (out: Step)
+    requires { at <= len(t) }
+    ensures { at <= out.next && out.next <= len(t) }
+    ensures { !out.ok || at < out.next }
+    effects {}
+{
+    if at < len(t) && is_name(t[at].code) {
+        Step { ok: true, next: at + 1 }
+    } else {
+        Step { ok: false, next: at }
+    }
+}
+
+// A node that takes its text from the token at `at`.
+fn node(kind: Kind, t: [Token], at: u64, count: u64) -> (out: Node)
+    effects {}
+{
+    if at < len(t) {
+        Node { kind: kind, from: t[at].from, to: t[at].to, count: count }
+    } else {
+        Node { kind: kind, from: 0, to: 0, count: count }
+    }
+}
+
+// Skips a type such as u64 or [[Point]].
+fn type_at(t: [Token], at: u64) -> (out: Step)
+    requires { at <= len(t) }
+    ensures { at <= out.next && out.next <= len(t) }
+    ensures { !out.ok || at < out.next }
+    effects {}
+{
+    let mut i = at;
+    while peek(t, i) == 91 && i < len(t)
+        invariant { at <= i && i <= len(t) }
+        decreases { len(t) - i }
+    {
+        i = i + 1;
+    }
+    let name = name_at(t, i);
+    let mut j = name.next;
+    let mut open = i - at;
+    while open > 0 && peek(t, j) == 93 && j < len(t)
+        invariant { name.next <= j && j <= len(t) }
+        decreases { len(t) - j }
+    {
+        j = j + 1;
+        open = open - 1;
+    }
+    Step { ok: name.ok && open == 0, next: j }
+}
+
+fn type_node(t: [Token], at: u64, end: u64) -> (out: Node)
+    effects {}
+{
+    if at < len(t) && 0 < end && end <= len(t) {
+        Node { kind: Kind::Type, from: t[at].from, to: t[end - 1].to, count: 0 }
+    } else {
+        Node { kind: Kind::Type, from: 0, to: 0, count: 0 }
+    }
+}
+
+fn fail(at: u64, nodes: [Node]) -> (out: Parsed)
+    ensures { !out.ok && out.next == at }
+    effects {}
+{
+    Parsed { ok: false, next: at, nodes: nodes, unit: false }
+}
+
+fn leaf(t: [Token], at: u64, kind: Kind, nodes: [Node]) -> (out: Parsed)
+    requires { at < len(t) }
+    ensures { out.ok && out.next == at + 1 }
+    effects { alloc }
+{
+    Parsed { ok: true, next: at + 1, nodes: push(nodes, node(kind, t, at, 0)), unit: false }
+}
+
+// How tightly a binary operator holds, or 0 for anything else.
+fn level(code: u64) -> (out: u64)
+    ensures { out <= 5 && (out == 0 || code > 0) }
+    effects {}
+{
+    if code == 408 { 1 }
+    else if code == 407 { 2 }
+    else if code == 403 || code == 404 || code == 60 || code == 405
+        || code == 62 || code == 406 { 3 }
+    else if code == 43 || code == 45 { 4 }
+    else if code == 42 || code == 47 || code == 37 { 5 }
+    else { 0 }
+}
+
+// ---- expressions
+//
+// These functions call each other. Each call must shrink the measure
+// 100 * (200 - depth) + rank: it either goes to a lower rank or one deeper.
+
+fn binary(t: [Token], at: u64, depth: u64, min: u64, nodes: [Node]) -> (out: Parsed)
+    requires { at <= len(t) && depth <= 200 && 1 <= min && min <= 6 }
+    ensures { at <= out.next && out.next <= len(t) }
+    ensures { !out.ok || at < out.next }
+    effects { alloc }
+    decreases { 100 * (200 - depth) + 2 * (10 - min) + 1 }
+{
+    let first = unary(t, at, depth, nodes);
+    operators(t, first, depth, min)
+}
+
+// Applies operators of level `min` and above to an operand already read.
+fn operators(t: [Token], first: Parsed, depth: u64, min: u64) -> (out: Parsed)
+    requires { first.next <= len(t) && depth <= 200 && 1 <= min && min <= 6 }
+    ensures { first.next <= out.next && out.next <= len(t) }
+    ensures { !out.ok || first.ok }
+    effects { alloc }
+    decreases { 100 * (200 - depth) + 2 * (10 - min) }
+{
+    let mut ok = first.ok;
+    let mut i = first.next;
+    let mut nodes = first.nodes;
+    let mut compared = false;    // comparisons do not chain
+    let mut rank = level(peek(t, i));
+    while ok && rank >= min && !(compared && rank == 3) && i < len(t)
+        invariant { first.next <= i && i <= len(t) }
+        invariant { rank <= 5 && (!ok || first.ok) }
+        decreases { len(t) - i }
+    {
+        let right = binary(t, i + 1, depth, rank + 1, nodes);
+        nodes = right.nodes;
+        if right.ok {
+            nodes = push(nodes, node(Kind::Binary, t, i, 2));
+        } else {
+            ok = false;
+        }
+        compared = rank == 3;
+        i = right.next;
+        rank = level(peek(t, i));
+    }
+    Parsed { ok: ok, next: i, nodes: nodes, unit: false }
+}
+
+fn unary(t: [Token], at: u64, depth: u64, nodes: [Node]) -> (out: Parsed)
+    requires { at <= len(t) && depth <= 200 }
+    ensures { at <= out.next && out.next <= len(t) }
+    ensures { !out.ok || at < out.next }
+    effects { alloc }
+    decreases { 100 * (200 - depth) + 5 }
+{
+    if peek(t, at) == 33 && depth < 200 {    // !
+        let inner = unary(t, at + 1, depth + 1, nodes);
+        Parsed {
+            ok: inner.ok,
+            next: inner.next,
+            nodes: push(inner.nodes, node(Kind::Not, t, at, 1)),
+            unit: false,
+        }
+    } else {
+        let first = primary(t, at, depth, false, nodes);
+        postfix(t, first, depth)
+    }
+}
+
+// Indexing and fields: a[i] and a.b
+fn postfix(t: [Token], first: Parsed, depth: u64) -> (out: Parsed)
+    requires { first.next <= len(t) && depth <= 200 }
+    ensures { first.next <= out.next && out.next <= len(t) }
+    ensures { !out.ok || first.ok }
+    effects { alloc }
+    decreases { 100 * (200 - depth) + 4 }
+{
+    let mut ok = first.ok;
+    let mut i = first.next;
+    let mut nodes = first.nodes;
+    let mut more = true;
+    while ok && more
+        invariant { first.next <= i && i <= len(t) }
+        invariant { !ok || first.ok }
+        decreases { len(t) - i + (if ok && more { 1 } else { 0 }) }
+    {
+        let code = peek(t, i);
+        if code == 91 && depth < 200 {    // [
+            let index = binary(t, i + 1, depth + 1, 1, nodes);
+            let close = expect(t, index.next, 93);
+            nodes = index.nodes;
+            if index.ok && close.ok {
+                nodes = push(nodes, node(Kind::Index, t, i, 2));
+                i = close.next;
+            } else {
+                ok = false;
+            }
+        } else if code == 46 {    // .
+            let field = name_at(t, i + 1);
+            if field.ok {
+                nodes = push(nodes, node(Kind::Field, t, i + 1, 1));
+                i = field.next;
+            } else {
+                ok = false;
+            }
+        } else if code == 91 {    // too deep
+            ok = false;
+        } else {
+            more = false;
+        }
+    }
+    Parsed { ok: ok, next: i, nodes: nodes, unit: false }
+}
+
+// `statement` says that an if or match here may be a statement.
+fn primary(t: [Token], at: u64, depth: u64, statement: bool, nodes: [Node]) -> (out: Parsed)
+    requires { at <= len(t) && depth <= 200 }
+    ensures { at <= out.next && out.next <= len(t) }
+    ensures { !out.ok || at < out.next }
+    effects { alloc }
+    decreases { 100 * (200 - depth) + 3 }
+{
+    let code = peek(t, at);
+    if code == 2 && at < len(t) { leaf(t, at, Kind::Int, nodes) }
+    else if code == 3 && at < len(t) { leaf(t, at, Kind::Text, nodes) }
+    else if (code == 310 || code == 311) && at < len(t) { leaf(t, at, Kind::Bool, nodes) }
+    else if depth == 200 || at == len(t) { fail(at, nodes) }
+    else if code == 40 { parens(t, at, depth, nodes) }
+    else if code == 91 { list(t, at, depth, nodes) }
+    else if code == 306 { conditional(t, at, depth, statement, nodes) }
+    else if code == 309 { matching(t, at, depth, statement, nodes) }
+    else if is_name(code) { named(t, at, depth, nodes) }
+    else { fail(at, nodes) }
+}
+
+fn parens(t: [Token], at: u64, depth: u64, nodes: [Node]) -> (out: Parsed)
+    requires { at < len(t) && depth < 200 }
+    ensures { at <= out.next && out.next <= len(t) }
+    ensures { !out.ok || at < out.next }
+    effects { alloc }
+    decreases { 100 * (200 - depth) + 2 }
+{
+    let inner = binary(t, at + 1, depth + 1, 1, nodes);
+    let close = expect(t, inner.next, 41);
+    Parsed { ok: inner.ok && close.ok, next: close.next, nodes: inner.nodes, unit: false }
+}
+
+// Expressions separated by commas, up to and including `end`.
+fn sequence(t: [Token], at: u64, depth: u64, end: u64, nodes: [Node]) -> (out: Items)
+    requires { at <= len(t) && depth < 200 }
+    ensures { at <= out.next && out.next <= len(t) }
+    ensures { !out.ok || at < out.next }
+    ensures { out.count <= out.next - at }
+    effects { alloc }
+    decreases { 100 * (200 - depth) + 1 }
+{
+    let mut ok = true;
+    let mut more = true;
+    let mut i = at;
+    let mut count = 0;
+    let mut made = nodes;
+    while ok && more
+        invariant { at <= i && i <= len(t) && count <= i - at }
+        invariant { !ok || more || at < i }
+        decreases { len(t) - i + (if ok && more { 1 } else { 0 }) }
+    {
+        if peek(t, i) == end && i < len(t) {
+            i = i + 1;
+            more = false;
+        } else {
+            let item = binary(t, i, depth + 1, 1, made);
+            made = item.nodes;
+            let comma = expect(t, item.next, 44);
+            let close = expect(t, item.next, end);
+            if item.ok && comma.ok {
+                i = comma.next;
+                count = count + 1;
+            } else if item.ok && close.ok {
+                i = close.next;
+                count = count + 1;
+                more = false;
+            } else {
+                ok = false;
+            }
+        }
+    }
+    Items { ok: ok, next: i, nodes: made, count: count }
+}
+
+fn list(t: [Token], at: u64, depth: u64, nodes: [Node]) -> (out: Parsed)
+    requires { at < len(t) && depth < 200 }
+    ensures { at <= out.next && out.next <= len(t) }
+    ensures { !out.ok || at < out.next }
+    effects { alloc }
+    decreases { 100 * (200 - depth) + 2 }
+{
+    let inside = sequence(t, at + 1, depth, 93, nodes);
+    let made = push(inside.nodes, node(Kind::Array, t, at, inside.count));
+    Parsed { ok: inside.ok, next: inside.next, nodes: made, unit: false }
+}
+
+// Something starting with a name: E::V, Point {..}, f(..) or a variable.
+fn named(t: [Token], at: u64, depth: u64, nodes: [Node]) -> (out: Parsed)
+    requires { at < len(t) && depth < 200 }
+    ensures { at <= out.next && out.next <= len(t) }
+    ensures { !out.ok || at < out.next }
+    effects { alloc }
+    decreases { 100 * (200 - depth) + 2 }
+{
+    let after = peek(t, at + 1);
+    if after == 400 && at + 1 < len(t) {
+        variant(t, at, depth, nodes)
+    } else if peek(t, at) == 4 && after == 123 && at + 1 < len(t) {
+        literal(t, at, depth, nodes)
+    } else if after == 40 && at + 1 < len(t) {
+        let args = sequence(t, at + 2, depth, 41, nodes);
+        let made = push(args.nodes, node(Kind::Call, t, at, args.count));
+        Parsed { ok: args.ok, next: args.next, nodes: made, unit: false }
+    } else {
+        leaf(t, at, Kind::Var, nodes)
+    }
+}
+
+fn variant(t: [Token], at: u64, depth: u64, nodes: [Node]) -> (out: Parsed)
+    requires { at < len(t) && 1 < len(t) - at && depth < 200 }
+    ensures { at <= out.next && out.next <= len(t) }
+    ensures { !out.ok || at < out.next }
+    effects { alloc }
+    decreases { 100 * (200 - depth) + 1 }
+{
+    let name = name_at(t, at + 2);
+    let made = push(nodes, node(Kind::Name, t, at + 2, 0));
+    if name.ok && peek(t, name.next) == 40 && name.next < len(t) {
+        let inner = binary(t, name.next + 1, depth + 1, 1, made);
+        let close = expect(t, inner.next, 41);
+        let whole = push(inner.nodes, node(Kind::Variant, t, at, 2));
+        Parsed { ok: inner.ok && close.ok, next: close.next, nodes: whole, unit: false }
+    } else {
+        let whole = push(made, node(Kind::Variant, t, at, 1));
+        Parsed { ok: name.ok, next: name.next, nodes: whole, unit: false }
+    }
+}
+
+// Name { field: value, .. }
+fn literal(t: [Token], at: u64, depth: u64, nodes: [Node]) -> (out: Parsed)
+    requires { at < len(t) && 1 < len(t) - at && depth < 200 }
+    ensures { at <= out.next && out.next <= len(t) }
+    ensures { !out.ok || at < out.next }
+    effects { alloc }
+    decreases { 100 * (200 - depth) + 1 }
+{
+    let start = at + 2;
+    let mut ok = true;
+    let mut more = true;
+    let mut i = start;
+    let mut count = 0;
+    let mut made = nodes;
+    while ok && more
+        invariant { start <= i && i <= len(t) && count <= i - start }
+        decreases { len(t) - i + (if ok && more { 1 } else { 0 }) }
+    {
+        if peek(t, i) == 125 && i < len(t) {
+            i = i + 1;
+            more = false;
+        } else {
+            let field = name_at(t, i);
+            let colon = expect(t, field.next, 58);
+            let value = binary(t, colon.next, depth + 1, 1, made);
+            made = push(value.nodes, node(Kind::Init, t, i, 1));
+            let comma = expect(t, value.next, 44);
+            let close = expect(t, value.next, 125);
+            let sound = field.ok && colon.ok && value.ok;
+            if sound && comma.ok {
+                i = comma.next;
+                count = count + 1;
+            } else if sound && close.ok {
+                i = close.next;
+                count = count + 1;
+                more = false;
+            } else {
+                ok = false;
+            }
+        }
+    }
+    let whole = push(made, node(Kind::Struct, t, at, count));
+    Parsed { ok: ok, next: i, nodes: whole, unit: false }
+}
+
+fn conditional(t: [Token], at: u64, depth: u64, statement: bool, nodes: [Node]) -> (out: Parsed)
+    requires { at < len(t) && depth < 200 }
+    ensures { at <= out.next && out.next <= len(t) }
+    ensures { !out.ok || at < out.next }
+    effects { alloc }
+    decreases { 100 * (200 - depth) + 2 }
+{
+    let test = binary(t, at + 1, depth + 1, 1, nodes);
+    let then = block(t, test.next, depth + 1, test.nodes);
+    let good = test.ok && then.ok;
+    if good && peek(t, then.next) == 307 && then.next < len(t) {    // else
+        let after = then.next + 1;
+        if peek(t, after) == 306 && after < len(t) && depth < 199 {    // else if
+            let nested = conditional(t, after, depth + 1, true, then.nodes);
+            let kind = if nested.unit { Kind::Block } else { Kind::ValueBlock };
+            let wrapped = push(nested.nodes, node(kind, t, after, 1));
+            let unit = then.unit && nested.unit;
+            finish_if(t, at, statement, 3, unit, Parsed {
+                ok: nested.ok, next: nested.next, nodes: wrapped, unit: unit,
+            })
+        } else {
+            let other = block(t, after, depth + 1, then.nodes);
+            finish_if(t, at, statement, 3, then.unit && other.unit, other)
+        }
+    } else {
+        finish_if(t, at, statement, 2, then.unit, Parsed {
+            ok: good, next: then.next, nodes: then.nodes, unit: then.unit,
+        })
+    }
+}
+
+fn finish_if(t: [Token], at: u64, statement: bool, count: u64, unit: bool, last: Parsed) -> (out: Parsed)
+    ensures { out.ok == last.ok && out.next == last.next }
+    effects { alloc }
+{
+    let kind = if statement && unit { Kind::When } else { Kind::If };
+    let made = push(last.nodes, node(kind, t, at, count));
+    Parsed { ok: last.ok, next: last.next, nodes: made, unit: unit }
+}
+
+fn matching(t: [Token], at: u64, depth: u64, statement: bool, nodes: [Node]) -> (out: Parsed)
+    requires { at < len(t) && depth < 200 }
+    ensures { at <= out.next && out.next <= len(t) }
+    ensures { !out.ok || at < out.next }
+    effects { alloc }
+    decreases { 100 * (200 - depth) + 2 }
+{
+    let subject = binary(t, at + 1, depth + 1, 1, nodes);
+    let open = expect(t, subject.next, 123);
+    let start = open.next;
+    let mut ok = subject.ok && open.ok;
+    let mut i = start;
+    let mut made = subject.nodes;
+    let mut count = 0;
+    let mut unit = true;
+    let mut more = true;
+    while ok && more
+        invariant { start <= i && i <= len(t) && count <= i - start }
+        invariant { !ok || subject.ok && open.ok }
+        decreases { len(t) - i + (if ok && more { 1 } else { 0 }) }
+    {
+        if peek(t, i) == 125 && i < len(t) {
+            i = i + 1;
+            more = false;
+        } else {
+            let arm = match_arm(t, i, depth, made);
+            made = arm.nodes;
+            if arm.ok {
+                let comma = expect(t, arm.next, 44);
+                i = comma.next;
+                count = count + 1;
+                unit = unit && arm.unit;
+            } else {
+                ok = false;
+            }
+        }
+    }
+    let kind = if statement && unit { Kind::Cases } else { Kind::Match };
+    if ok {
+        made = push(made, node(kind, t, at, count + 1));
+    }
+    Parsed { ok: ok, next: i, nodes: made, unit: unit }
+}
+
+// _ => body   or   E::V => body   or   E::V(x) => body
+fn match_arm(t: [Token], at: u64, depth: u64, nodes: [Node]) -> (out: Parsed)
+    requires { at <= len(t) && depth < 200 }
+    ensures { at <= out.next && out.next <= len(t) }
+    ensures { !out.ok || at < out.next }
+    effects { alloc }
+    decreases { 100 * (200 - depth) + 1 }
+{
+    let first = name_at(t, at);
+    if first.ok && peek(t, at) == 5 {
+        arm_body(t, at, depth, first.next, 0, nodes)
+    } else {
+        let sep = expect(t, first.next, 400);
+        let name = name_at(t, sep.next);
+        let sound = first.ok && sep.ok && name.ok;
+        let made = push(nodes, node(Kind::Name, t, sep.next, 0));
+        if sound && peek(t, name.next) == 40 && name.next < len(t) {
+            let binding = name_at(t, name.next + 1);
+            let close = expect(t, binding.next, 41);
+            if binding.ok && close.ok {
+                let both = push(made, node(Kind::Name, t, name.next + 1, 0));
+                arm_body(t, at, depth, close.next, 2, both)
+            } else {
+                fail(close.next, made)
+            }
+        } else if sound {
+            arm_body(t, at, depth, name.next, 1, made)
+        } else {
+            fail(at, nodes)
+        }
+    }
+}
+
+fn arm_body(t: [Token], at: u64, depth: u64, arrow: u64, names: u64, nodes: [Node]) -> (out: Parsed)
+    requires { at < arrow && arrow <= len(t) && names <= 2 && depth < 200 }
+    ensures { at <= out.next && out.next <= len(t) }
+    ensures { !out.ok || at < out.next }
+    effects { alloc }
+    decreases { 100 * (200 - depth) }
+{
+    let sign = expect(t, arrow, 402);
+    if sign.ok && peek(t, sign.next) == 123 {
+        let body = block(t, sign.next, depth + 1, nodes);
+        let made = push(body.nodes, node(Kind::Arm, t, at, names + 1));
+        Parsed { ok: body.ok, next: body.next, nodes: made, unit: body.unit }
+    } else {
+        let value = binary(t, sign.next, depth + 1, 1, nodes);
+        let wrapped = push(value.nodes, node(Kind::ValueBlock, t, sign.next, 1));
+        let made = push(wrapped, node(Kind::Arm, t, at, names + 1));
+        let good = sign.ok && value.ok && peek(t, value.next) != 61;
+        Parsed { ok: good, next: value.next, nodes: made, unit: false }
+    }
+}
+
+// ---- statements
+
+fn block(t: [Token], at: u64, depth: u64, nodes: [Node]) -> (out: Parsed)
+    requires { at <= len(t) && depth <= 200 }
+    ensures { at <= out.next && out.next <= len(t) }
+    ensures { !out.ok || at < out.next }
+    effects { alloc }
+    decreases { 100 * (200 - depth) + 50 }
+{
+    let open = expect(t, at, 123);
+    let start = open.next;
+    let mut ok = open.ok;
+    let mut i = start;
+    let mut made = nodes;
+    let mut count = 0;
+    let mut valued = false;
+    let mut more = true;
+    while ok && more
+        invariant { start <= i && i <= len(t) && count <= i - start }
+        invariant { !ok || open.ok }
+        decreases { len(t) - i + (if ok && more { 1 } else { 0 }) }
+    {
+        if peek(t, i) == 125 && i < len(t) {
+            i = i + 1;
+            more = false;
+        } else {
+            let one = statement(t, i, depth, made);
+            made = one.nodes;
+            if one.ok {
+                count = count + 1;
+                i = one.next;
+                if !one.unit {    // the value of the block, so it ends here
+                    valued = true;
+                    let close = expect(t, i, 125);
+                    i = close.next;
+                    ok = close.ok;
+                    more = false;
+                }
+            } else {
+                ok = false;
+                i = one.next;
+                count = 0;
+            }
+        }
+    }
+    let kind = if valued { Kind::ValueBlock } else { Kind::Block };
+    let whole = push(made, node(kind, t, at, count));
+    Parsed { ok: ok, next: i, nodes: whole, unit: !valued }
+}
+
+// One statement. `unit` is false if it is the value that ends a block.
+fn statement(t: [Token], at: u64, depth: u64, nodes: [Node]) -> (out: Parsed)
+    requires { at <= len(t) && depth <= 200 }
+    ensures { at <= out.next && out.next <= len(t) }
+    ensures { !out.ok || at < out.next }
+    effects { alloc }
+    decreases { 100 * (200 - depth) + 40 }
+{
+    let code = peek(t, at);
+    if code == 304 && at < len(t) {
+        let_statement(t, at, depth, nodes)
+    } else if code == 308 && at < len(t) {
+        while_statement(t, at, depth, nodes)
+    } else if is_name(code) && at < len(t) && peek(t, at + 1) == 61 {
+        assign_statement(t, at, depth, nodes)
+    } else if (code == 306 || code == 309) && depth < 200 {
+        let first = primary(t, at, depth, true, nodes);
+        if first.ok && first.unit {
+            first
+        } else {
+            let indexed = postfix(t, first, depth);
+            let whole = operators(t, indexed, depth, 1);
+            Parsed {
+                ok: whole.ok && peek(t, whole.next) != 61,
+                next: whole.next, nodes: whole.nodes, unit: false,
+            }
+        }
+    } else {
+        let value = binary(t, at, depth, 1, nodes);
+        Parsed {
+            ok: value.ok && peek(t, value.next) != 61,
+            next: value.next, nodes: value.nodes, unit: false,
+        }
+    }
+}
+
+fn let_statement(t: [Token], at: u64, depth: u64, nodes: [Node]) -> (out: Parsed)
+    requires { at < len(t) && depth <= 200 }
+    ensures { at <= out.next && out.next <= len(t) }
+    ensures { !out.ok || at < out.next }
+    effects { alloc }
+    decreases { 100 * (200 - depth) + 30 }
+{
+    let mutable = peek(t, at + 1) == 305 && at + 1 < len(t);
+    let start = if mutable { at + 2 } else { at + 1 };
+    let name = name_at(t, start);
+    let colon = expect(t, name.next, 58);
+    let mut typed = true;
+    let mut after = name.next;
+    let mut made = nodes;
+    let mut count = 1;
+    if colon.ok {
+        let type_ = type_at(t, colon.next);
+        typed = type_.ok;
+        after = type_.next;
+        made = push(made, type_node(t, colon.next, type_.next));
+        count = 2;
+    }
+    let sign = expect(t, after, 61);
+    let value = binary(t, sign.next, depth, 1, made);
+    let semi = expect(t, value.next, 59);
+    let kind = if mutable { Kind::LetMut } else { Kind::Let };
+    let whole = push(value.nodes, node(kind, t, start, count));
+    let good = name.ok && typed && sign.ok && value.ok && semi.ok;
+    Parsed { ok: good, next: semi.next, nodes: whole, unit: true }
+}
+
+fn assign_statement(t: [Token], at: u64, depth: u64, nodes: [Node]) -> (out: Parsed)
+    requires { at < len(t) && 1 < len(t) - at && depth <= 200 }
+    ensures { at <= out.next && out.next <= len(t) }
+    ensures { !out.ok || at < out.next }
+    effects { alloc }
+    decreases { 100 * (200 - depth) + 30 }
+{
+    let value = binary(t, at + 2, depth, 1, nodes);
+    let semi = expect(t, value.next, 59);
+    let made = push(value.nodes, node(Kind::Assign, t, at, 1));
+    Parsed { ok: value.ok && semi.ok, next: semi.next, nodes: made, unit: true }
+}
+
+// { expression }
+fn braced(t: [Token], at: u64, depth: u64, nodes: [Node]) -> (out: Parsed)
+    requires { at <= len(t) && depth <= 200 }
+    ensures { at <= out.next && out.next <= len(t) }
+    ensures { !out.ok || at < out.next }
+    effects { alloc }
+    decreases { 100 * (200 - depth) + 20 }
+{
+    let open = expect(t, at, 123);
+    let value = binary(t, open.next, depth, 1, nodes);
+    let close = expect(t, value.next, 125);
+    let good = open.ok && value.ok && close.ok;
+    Parsed { ok: good, next: close.next, nodes: value.nodes, unit: false }
+}
+
+fn while_statement(t: [Token], at: u64, depth: u64, nodes: [Node]) -> (out: Parsed)
+    requires { at < len(t) && depth <= 200 }
+    ensures { at <= out.next && out.next <= len(t) }
+    ensures { !out.ok || at < out.next }
+    effects { alloc }
+    decreases { 100 * (200 - depth) + 30 }
+{
+    let test = binary(t, at + 1, depth, 1, nodes);
+    let mut ok = test.ok;
+    let mut i = test.next;
+    let mut made = test.nodes;
+    let mut count = 1;
+    let mut more = true;
+    while ok && more
+        invariant { test.next <= i && i <= len(t) }
+        invariant { !ok || test.ok && count < i - at }
+        decreases { len(t) - i + (if ok && more { 1 } else { 0 }) }
+    {
+        let code = peek(t, i);
+        if (code == 315 || code == 316) && i < len(t) {
+            let clause = braced(t, i + 1, depth, made);
+            let kind = if code == 315 { Kind::Invariant } else { Kind::Decreases };
+            made = push(clause.nodes, node(kind, t, i, 1));
+            if clause.ok {
+                count = count + 1;
+            } else {
+                ok = false;
+            }
+            i = clause.next;
+        } else {
+            more = false;
+        }
+    }
+    if ok && depth < 200 {
+        let body = block(t, i, depth + 1, made);
+        let whole = push(body.nodes, node(Kind::While, t, at, count + 1));
+        Parsed { ok: body.ok, next: body.next, nodes: whole, unit: true }
+    } else {
+        fail(i, made)
+    }
+}
+
+// ---- declarations
+
+// name: type, as a parameter, result or field
+fn typed_name(t: [Token], at: u64, kind: Kind, nodes: [Node]) -> (out: Parsed)
+    requires { at <= len(t) }
+    ensures { at <= out.next && out.next <= len(t) }
+    ensures { !out.ok || at < out.next }
+    effects { alloc }
+{
+    let name = name_at(t, at);
+    let colon = expect(t, name.next, 58);
+    let type_ = type_at(t, colon.next);
+    let made = push(push(nodes, type_node(t, colon.next, type_.next)), node(kind, t, at, 1));
+    let good = name.ok && colon.ok && type_.ok;
+    Parsed { ok: good, next: type_.next, nodes: made, unit: true }
+}
+
+// The members of a struct, enum or parameter list, up to and including `end`.
+fn members(t: [Token], at: u64, kind: Kind, end: u64, nodes: [Node]) -> (out: Items)
+    requires { at <= len(t) }
+    ensures { at <= out.next && out.next <= len(t) }
+    ensures { !out.ok || at < out.next }
+    ensures { out.count <= out.next - at }
+    effects { alloc }
+{
+    let mut ok = true;
+    let mut more = true;
+    let mut i = at;
+    let mut count = 0;
+    let mut made = nodes;
+    while ok && more
+        invariant { at <= i && i <= len(t) && count <= i - at }
+        invariant { !ok || more || at < i }
+        decreases { len(t) - i + (if ok && more { 1 } else { 0 }) }
+    {
+        if peek(t, i) == end && i < len(t) {
+            i = i + 1;
+            more = false;
+        } else {
+            let one = member(t, i, kind, made);
+            made = one.nodes;
+            let comma = expect(t, one.next, 44);
+            let close = expect(t, one.next, end);
+            if one.ok && comma.ok {
+                i = comma.next;
+                count = count + 1;
+            } else if one.ok && close.ok {
+                i = close.next;
+                count = count + 1;
+                more = false;
+            } else {
+                ok = false;
+                i = one.next;
+                count = 0;
+            }
+        }
+    }
+    Items { ok: ok, next: i, nodes: made, count: count }
+}
+
+// A variant may carry a type. Every other member is name: type.
+fn member(t: [Token], at: u64, kind: Kind, nodes: [Node]) -> (out: Parsed)
+    requires { at <= len(t) }
+    ensures { at <= out.next && out.next <= len(t) }
+    ensures { !out.ok || at < out.next }
+    effects { alloc }
+{
+    match kind {
+        Kind::VariantDecl => {
+            let name = name_at(t, at);
+            if peek(t, name.next) == 40 && name.next < len(t) {
+                let type_ = type_at(t, name.next + 1);
+                let close = expect(t, type_.next, 41);
+                let inner = push(nodes, type_node(t, name.next + 1, type_.next));
+                let made = push(inner, node(kind, t, at, 1));
+                let good = name.ok && type_.ok && close.ok;
+                Parsed { ok: good, next: close.next, nodes: made, unit: true }
+            } else {
+                let made = push(nodes, node(kind, t, at, 0));
+                Parsed { ok: name.ok, next: name.next, nodes: made, unit: true }
+            }
+        }
+        _ => typed_name(t, at, kind, nodes),
+    }
+}
+
+// struct Name { .. } or enum Name { .. }
+fn type_declaration(t: [Token], at: u64, nodes: [Node]) -> (out: Parsed)
+    requires { at < len(t) }
+    ensures { at <= out.next && out.next <= len(t) }
+    ensures { !out.ok || at < out.next }
+    effects { alloc }
+{
+    let is_struct = peek(t, at) == 302;
+    let kind = if is_struct { Kind::StructDecl } else { Kind::EnumDecl };
+    let part = if is_struct { Kind::FieldDecl } else { Kind::VariantDecl };
+    let name = name_at(t, at + 1);
+    let open = expect(t, name.next, 123);
+    let inside = members(t, open.next, part, 125, nodes);
+    let made = push(inside.nodes, node(kind, t, at + 1, inside.count));
+    let good = name.ok && open.ok && inside.ok;
+    Parsed { ok: good, next: inside.next, nodes: made, unit: true }
+}
+
+// The names between the braces of effects { .. }
+fn effect_names(t: [Token], at: u64, nodes: [Node]) -> (out: Items)
+    requires { at <= len(t) }
+    ensures { at <= out.next && out.next <= len(t) }
+    ensures { !out.ok || at < out.next }
+    effects { alloc }
+{
+    let open = expect(t, at, 123);
+    let mut ok = open.ok;
+    let mut more = true;
+    let mut i = open.next;
+    let mut count = 0;
+    let mut made = nodes;
+    while ok && more
+        invariant { open.next <= i && i <= len(t) && count <= i - open.next }
+        invariant { !ok || open.ok }
+        decreases { len(t) - i + (if ok && more { 1 } else { 0 }) }
+    {
+        if peek(t, i) == 125 && i < len(t) {
+            i = i + 1;
+            more = false;
+        } else {
+            let name = name_at(t, i);
+            made = push(made, node(Kind::Name, t, i, 0));
+            let comma = expect(t, name.next, 44);
+            let close = expect(t, name.next, 125);
+            if name.ok && comma.ok {
+                i = comma.next;
+                count = count + 1;
+            } else if name.ok && close.ok {
+                i = close.next;
+                count = count + 1;
+                more = false;
+            } else {
+                ok = false;
+            }
+        }
+    }
+    Items { ok: ok, next: i, nodes: made, count: count }
+}
+
+// requires, ensures, effects and decreases, in any order
+fn clauses(t: [Token], at: u64, nodes: [Node]) -> (out: Items)
+    requires { at <= len(t) }
+    ensures { at <= out.next && out.next <= len(t) }
+    ensures { out.count <= out.next - at }
+    effects { alloc }
+{
+    let mut ok = true;
+    let mut more = true;
+    let mut i = at;
+    let mut count = 0;
+    let mut made = nodes;
+    while ok && more
+        invariant { at <= i && i <= len(t) && count <= i - at }
+        decreases { len(t) - i + (if ok && more { 1 } else { 0 }) }
+    {
+        let code = peek(t, i);
+        if (code == 312 || code == 313 || code == 316) && i < len(t) {
+            let clause = braced(t, i + 1, 0, made);
+            let kind = if code == 312 {
+                Kind::Requires
+            } else if code == 313 {
+                Kind::Ensures
+            } else {
+                Kind::Decreases
+            };
+            made = push(clause.nodes, node(kind, t, i, 1));
+            if clause.ok {
+                i = clause.next;
+                count = count + 1;
+            } else {
+                ok = false;
+            }
+        } else if code == 314 && i < len(t) {
+            let names = effect_names(t, i + 1, made);
+            made = push(names.nodes, node(Kind::Effects, t, i, names.count));
+            if names.ok {
+                i = names.next;
+                count = count + 1;
+            } else {
+                ok = false;
+            }
+        } else {
+            more = false;
+        }
+    }
+    Items { ok: ok, next: i, nodes: made, count: count }
+}
+
+fn function(t: [Token], at: u64, nodes: [Node]) -> (out: Parsed)
+    requires { at < len(t) }
+    ensures { at <= out.next && out.next <= len(t) }
+    ensures { !out.ok || at < out.next }
+    effects { alloc }
+{
+    let external = peek(t, at) == 301;
+    let keyword_at = if external { at + 1 } else { at };
+    let word = expect(t, keyword_at, 300);
+    let name = name_at(t, word.next);
+    let open = expect(t, name.next, 40);
+    let params = members(t, open.next, Kind::Param, 41, nodes);
+    let arrow = expect(t, params.next, 401);
+    let paren = expect(t, arrow.next, 40);
+    let result = typed_name(t, paren.next, Kind::Result, params.nodes);
+    let close = expect(t, result.next, 41);
+    let rest = clauses(t, close.next, result.nodes);
+    let header = word.ok && name.ok && open.ok && params.ok && arrow.ok
+        && paren.ok && result.ok && close.ok && rest.ok;
+    let kind = if external { Kind::Extern } else { Kind::Function };
+    let mut good = false;
+    let mut end = rest.next;
+    let mut made = rest.nodes;
+    if header {
+        let count = params.count + 1 + rest.count;
+        if external {
+            let semi = expect(t, rest.next, 59);
+            end = semi.next;
+            good = semi.ok;
+            made = push(made, node(kind, t, word.next, count));
+        } else {
+            let body = block(t, rest.next, 0, made);
+            end = body.next;
+            good = body.ok;
+            made = push(body.nodes, node(kind, t, word.next, count + 1));
+        }
+    }
+    Parsed { ok: good, next: end, nodes: made, unit: true }
+}
+
+fn parse_program(s: [u64]) -> (out: Output)
+    effects { alloc }
+{
+    let t = mark_structs(s, lex(s));
+    let mut nodes: [Node] = [];
+    let mut i = 0;
+    let mut ok = true;
+    let mut problem = 0;
+    while ok && i < len(t)
+        invariant { i <= len(t) }
+        decreases { len(t) - i + (if ok { 1 } else { 0 }) }
+    {
+        let code = peek(t, i);
+        let item = if code == 302 || code == 303 {
+            type_declaration(t, i, nodes)
+        } else {
+            function(t, i, nodes)
+        };
+        nodes = item.nodes;
+        if item.ok {
+            i = item.next;
+        } else {
+            ok = false;
+            problem = if item.next < len(t) { t[item.next].from } else { len(s) };
+        }
+    }
+    if ok { Output::Tree(nodes) } else { Output::Error(problem) }
+}
+
+fn main(input: [u64]) -> (out: Report)
+    effects { alloc }
+{
+    match parse_program(input) {
+        Output::Tree(nodes) => Report { ok: true, items: items(nodes), nodes: len(nodes), error_at: 0 },
+        Output::Error(at) => Report { ok: false, items: 0, nodes: 0, error_at: at },
+    }
+}
+
+// How many declarations the tree holds.
+fn items(nodes: [Node]) -> (out: u64)
+    ensures { out <= len(nodes) }
+    effects {}
+{
+    let mut i = 0;
+    let mut found = 0;
+    while i < len(nodes)
+        invariant { i <= len(nodes) && found <= i }
+        decreases { len(nodes) - i }
+    {
+        match nodes[i].kind {
+            Kind::Function => { found = found + 1; }
+            Kind::Extern => { found = found + 1; }
+            Kind::StructDecl => { found = found + 1; }
+            Kind::EnumDecl => { found = found + 1; }
+            _ => {}
+        }
+        i = i + 1;
+    }
+    found
+}

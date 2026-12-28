@@ -420,6 +420,12 @@ class RppTests(unittest.TestCase):
             result = call(functions, "main", [tuple(text.encode())])
             self.assertEqual(show(result), "Answer::" + want, text[:20])
 
+    def test_each_way_through_is_proven(self):
+        source = ("fn f(a: u64) -> (r: u64) ensures { r <= 10 } effects {} {"
+                  " if a < 10 { a } else if a < 20 { %s } else { 10 } }")
+        self.assertTrue(self.proven(source % "a - 10"))
+        self.assertFalse(self.proven(source % "a"))
+
     def test_proven_programs_never_fail(self):
         """Random programs: whatever is fully proven must run cleanly."""
         rng = random.Random(1)

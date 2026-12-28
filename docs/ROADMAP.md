@@ -18,7 +18,8 @@
 - [x] 6e. An expression parser written in R++, with the tree in a list
 - [x] 6f. An outline reader in R++: every declaration and statement
 - [x] 6g. Recursion that is proven to end
-- [ ] 6h. Full expression trees in the R++ parser
+- [x] 6h. The full parser, written in R++
+- [ ] 6i. The type and effect checker, written in R++
 - [ ] 6. Self-hosting: rewrite R++ in R++ (needs the steps above)
 
 Later: the bare-metal profile, then the hosted profile.

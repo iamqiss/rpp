@@ -394,20 +394,63 @@ class Prover:
                           may_trap(fn.decreases))
         if fn.body is None:
             return
-        result = self.value(fn.body, env, TRUE, False)
-        after = {**env, fn.result[0]: result}
-        for clause in fn.ensures:
-            self.require(clause, after, TRUE, clause[1], f"ensures of {fn.name}")
+        kept = [not may_trap(clause) for clause in fn.ensures]
+
+        def finish(_, way, result):
+            after = {**env, fn.result[0]: result}
+            for j, clause in enumerate(fn.ensures):
+                truth = self.clause(clause, after, way)
+                kept[j] = kept[j] and prove(self.facts, truth, way)
+
+        self.endings(fn.body, env, TRUE, finish)
+        for proven, clause in zip(kept, fn.ensures):
+            self.results.append((proven, clause[1], f"ensures of {fn.name}",
+                                 self.current))
 
     def merge(self, cond, a, b):
         """choose, without new symbols when both sides are already the same."""
         return a if a == b else self.choose(cond, a, b)
 
-    def arms(self, node, env, path, spec):
-        """Run every match arm. Returns (condition, names, value) for each."""
+    def endings(self, node, env, path, finish):
+        """Run code, splitting on an if or match that comes last, and call
+        finish(names, path, value) once for each way through. Proving the ways
+        one at a time is far cheaper than proving them all merged together."""
+        kind = node[0]
+        if kind == "block":
+            _, _, statements, value = node
+            env, last = dict(env), value
+            if value is None and statements and statements[-1][0] in ("when", "cases"):
+                statements, last = statements[:-1], statements[-1]
+            for statement in statements:
+                self.statement(statement, env, path, False)
+            if last is None:
+                finish(env, path, None)
+            else:
+                self.endings(last, env, path, finish)
+            return
+        if kind in ("if", "when"):
+            _, _, test, then, other = node
+            cond = self.value(test, env, path, False)
+            ways = [(cond, dict(env), then), (neg(cond), dict(env), other)]
+        elif kind in ("match", "cases"):
+            ways = self.patterns(node, env, path, False)
+        else:
+            finish(env, path, self.value(node, env, path, False))
+            return
+        for cond, names, body in ways:
+            mark = len(self.facts)    # what one way learns, others ignore
+            way = ("and", path, cond)
+            if body:
+                self.endings(body, names, way, finish)
+            else:
+                finish(names, way, None)
+            del self.facts[mark:]
+
+    def patterns(self, node, env, path, spec):
+        """(condition, names in scope, body) for every match arm."""
         subject = self.value(node[2], env, path, spec)
         order = [v for v, _ in self.functions.enums[subject.name]]
-        listed, found = [], []
+        listed, ways = [], []
         for _, _, enum, variant, binding, body in node[3]:
             if enum is None:
                 cond = ("and", *(neg(eq(subject.tag, num(order.index(v))))
@@ -418,9 +461,13 @@ class Prover:
             inner = dict(env)
             if binding not in (None, "_"):
                 inner[binding] = subject.payloads[variant]
-            result = self.value(body, inner, ("and", path, cond), spec)
-            found.append((cond, inner, result))
-        return found
+            ways.append((cond, inner, body))
+        return ways
+
+    def arms(self, node, env, path, spec):
+        """Run every match arm. Returns (condition, names, value) for each."""
+        return [(cond, inner, self.value(body, inner, ("and", path, cond), spec))
+                for cond, inner, body in self.patterns(node, env, path, spec)]
 
     def choose(self, cond, a, b):
         """The value that is a when cond holds and b when it does not."""
@@ -514,15 +561,27 @@ class Prover:
             start, safe = self.measure(decreases, head, inside)
             # Reading the measure happens now, so later facts must not help.
             readable = prove(self.facts, safe, inside)
-        end = dict(head)
-        self.value(body, end, inside, False)
-        for clause in invariants:
-            self.require(clause, end, inside, clause[1], "loop invariant kept")
+        else:
+            readable = False
+        kept = [not may_trap(clause) for clause in invariants]
+        shrinks = [bool(decreases) and readable and not may_trap(decreases)]
+
+        def finish(end, way, _):
+            for j, clause in enumerate(invariants):
+                truth = self.clause(clause, end, way)
+                kept[j] = kept[j] and prove(self.facts, truth, way)
+            if decreases:
+                stop, safe_stop = self.measure(decreases, end, way)
+                goal = ("and", le(num(0), start), lt(stop, start), safe_stop)
+                shrinks[0] = shrinks[0] and prove(self.facts, goal, way)
+
+        self.endings(body, dict(head), inside, finish)
+        for proven, clause in zip(kept, invariants):
+            self.results.append((proven, clause[1], "loop invariant kept",
+                                 self.current))
         if decreases:
-            stop, safe_stop = self.measure(decreases, end, inside)
-            goal = ("and", le(num(0), start), lt(stop, start), safe_stop)
-            self.oblige(goal, inside, line, "loop measure decreases",
-                        may_trap(decreases) or not readable)
+            self.results.append((shrinks[0], line, "loop measure decreases",
+                                 self.current))
         del self.facts[mark:]
 
         # After the loop: the invariant holds and the condition is false.
