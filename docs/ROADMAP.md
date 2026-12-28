@@ -17,7 +17,8 @@
 - [x] 6d. The lexer, written in R++
 - [x] 6e. An expression parser written in R++, with the tree in a list
 - [x] 6f. An outline reader in R++: every declaration and statement
-- [ ] 6g. Build expression trees inside those statements
+- [x] 6g. Recursion that is proven to end
+- [ ] 6h. Full expression trees in the R++ parser
 - [ ] 6. Self-hosting: rewrite R++ in R++ (needs the steps above)
 
 Later: the bare-metal profile, then the hosted profile.

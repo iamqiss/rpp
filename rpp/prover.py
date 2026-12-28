@@ -9,7 +9,10 @@ or ("bool", symbol, wanted_value). A slice is a Slice, a struct a Record and an 
 """
 from math import gcd
 
+from .syntax import cycles
+
 MAX = 2**64 - 1
+RECURSION = "recursive call"    # never falls back to a run-time check
 TRUE, FALSE = ("and",), ("or",)
 
 
@@ -296,6 +299,8 @@ class Prover:
         self.current = None
         self.facts, self.count, self.opaque = [], 0, {}
         self.traps = []      # bounds a contract needs in order not to fail
+        self.groups = cycles(functions)
+        self.entry = None    # this function's measure, if it has to shrink
 
     def symbol(self, kind):
         if kind in self.functions.enums:
@@ -382,6 +387,11 @@ class Prover:
                 self.require(clause, env, TRUE, clause[1], "requires of main")
         for clause in fn.requires:
             self.assume(clause, env, TRUE)
+        self.entry = None
+        if (self.groups[fn.name] and fn.decreases
+                and "diverge" not in fn.effects):
+            self.entry = (*self.measure(fn.decreases, env, TRUE),
+                          may_trap(fn.decreases))
         if fn.body is None:
             return
         result = self.value(fn.body, env, TRUE, False)
@@ -470,6 +480,17 @@ class Prover:
                         env[name] = self.merge(cond, inner[name], env[name])
         else:
             self.loop(node, env, path)
+
+    def progress(self, callee, env, path, line):
+        """A call that can lead back here must have a smaller measure."""
+        start, safe_start, risky = self.entry
+        proven = False
+        if callee.decreases:
+            stop, safe_stop = self.measure(callee.decreases, env, path)
+            goal = ("and", le(num(0), stop), lt(stop, start), safe_start, safe_stop)
+            proven = (not risky and not may_trap(callee.decreases)
+                      and prove(self.facts, goal, path))
+        self.results.append((proven, line, RECURSION, self.current))
 
     def measure(self, node, env, path):
         self.traps = []
@@ -597,6 +618,10 @@ class Prover:
             inner = {p: v for (p, _), v in zip(callee.params, values)}
             for clause in callee.requires:
                 self.require(clause, inner, path, line, f"requires of {name}")
+            # Before using what the callee promises: a promise must never
+            # help to show that the call which makes it comes to an end.
+            if self.entry and name in self.groups[self.current]:
+                self.progress(callee, inner, path, line)
             out = self.symbol(callee.result[1])
             after = {**inner, callee.result[0]: out}
             for clause in callee.ensures:
@@ -650,8 +675,16 @@ def verify(functions):
 
 
 def panic_errors(functions, results):
-    """A function that can stop on a failed check must say so."""
-    return list(dict.fromkeys(
-        f"line {line}: {what} is not proven, so {name} needs the panic effect"
-        for proven, line, what, name in results
-        if not proven and "panic" not in functions[name].effects))
+    """Unproven checks need the panic effect, and unproven recursion diverge."""
+    errors = []
+    for proven, line, what, name in results:
+        if proven:
+            continue
+        if what == RECURSION:
+            errors.append(f"line {line}: cannot prove this recursive call gets "
+                          f"closer to the end (see decreases), so {name} needs "
+                          "the diverge effect")
+        elif "panic" not in functions[name].effects:
+            errors.append(f"line {line}: {what} is not proven, so {name} needs "
+                          "the panic effect")
+    return list(dict.fromkeys(errors))

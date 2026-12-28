@@ -1,0 +1,127 @@
+// A recursive parser for sums such as 2 * (3 + 4) + 1.
+// Its recursion is proven to end without the diverge effect, the depth limit
+// keeps the stack small, and it can never panic.
+struct Parsed { ok: bool, value: u64, next: u64 }
+
+enum Answer {
+    Value(u64),
+    Error(u64),    // where it went wrong
+}
+
+fn failed(at: u64) -> (out: Parsed)
+    ensures { !out.ok && out.next == at }
+    effects {}
+{
+    Parsed { ok: false, value: 0, next: at }
+}
+
+fn skip(s: [u64], at: u64) -> (next: u64)
+    requires { at <= len(s) }
+    ensures { at <= next && next <= len(s) }
+    effects {}
+{
+    let mut i = at;
+    while i < len(s) && s[i] == 32
+        invariant { at <= i && i <= len(s) }
+        decreases { len(s) - i }
+    {
+        i = i + 1;
+    }
+    i
+}
+
+// The three functions below call each other. Each call has to shrink the
+// measure: 3 * (100 - depth) plus 2 for a sum, 1 for a term, 0 for a factor.
+
+// sum = term { + term }
+fn sum(s: [u64], at: u64, depth: u64) -> (out: Parsed)
+    requires { at <= len(s) && depth <= 100 }
+    ensures { at <= out.next && out.next <= len(s) }
+    ensures { !out.ok || at < out.next }
+    effects {}
+    decreases { 3 * (100 - depth) + 2 }
+{
+    let first = term(s, at, depth);
+    let mut ok = first.ok;
+    let mut value = first.value;
+    let mut i = first.next;
+    while ok && i < len(s) && s[i] == 43
+        invariant { at <= i && i <= len(s) }
+        invariant { !ok || at < i }
+        decreases { len(s) - i }
+    {
+        let right = term(s, i + 1, depth);
+        if right.ok && value <= 18446744073709551615 - right.value {
+            value = value + right.value;
+        } else {
+            ok = false;
+        }
+        i = right.next;
+    }
+    Parsed { ok: ok, value: value, next: i }
+}
+
+// term = factor { * factor }
+fn term(s: [u64], at: u64, depth: u64) -> (out: Parsed)
+    requires { at <= len(s) && depth <= 100 }
+    ensures { at <= out.next && out.next <= len(s) }
+    ensures { !out.ok || at < out.next }
+    effects {}
+    decreases { 3 * (100 - depth) + 1 }
+{
+    let first = factor(s, at, depth);
+    let mut ok = first.ok;
+    let mut value = first.value;
+    let mut i = first.next;
+    while ok && i < len(s) && s[i] == 42
+        invariant { at <= i && i <= len(s) }
+        invariant { !ok || at < i }
+        decreases { len(s) - i }
+    {
+        let right = factor(s, i + 1, depth);
+        if right.ok && (right.value == 0 || value <= 18446744073709551615 / right.value) {
+            value = value * right.value;
+        } else {
+            ok = false;
+        }
+        i = right.next;
+    }
+    Parsed { ok: ok, value: value, next: i }
+}
+
+// factor = digit | ( sum ), with spaces around it
+fn factor(s: [u64], at: u64, depth: u64) -> (out: Parsed)
+    requires { at <= len(s) && depth <= 100 }
+    ensures { at <= out.next && out.next <= len(s) }
+    ensures { !out.ok || at < out.next }
+    effects {}
+    decreases { 3 * (100 - depth) }
+{
+    let i = skip(s, at);
+    if i == len(s) {
+        failed(i)
+    } else if s[i] >= 48 && s[i] <= 57 {
+        Parsed { ok: true, value: s[i] - 48, next: skip(s, i + 1) }
+    } else if s[i] == 40 && depth < 100 {    // (
+        let inside = sum(s, i + 1, depth + 1);
+        let j = inside.next;
+        if inside.ok && j < len(s) && s[j] == 41 {
+            Parsed { ok: true, value: inside.value, next: skip(s, j + 1) }
+        } else {
+            failed(j)
+        }
+    } else {
+        failed(i)
+    }
+}
+
+fn main(input: [u64]) -> (out: Answer)
+    effects {}
+{
+    let parsed = sum(input, 0, 0);
+    if parsed.ok && parsed.next == len(input) {
+        Answer::Value(parsed.value)
+    } else {
+        Answer::Error(parsed.next)
+    }
+}

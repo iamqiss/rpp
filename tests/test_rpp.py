@@ -204,6 +204,7 @@ class RppTests(unittest.TestCase):
                 ("parser", ["12a"], "Parsed { ok: false, value: 0 }"),
                 ("calc", ["12 + 30 - 2"], "Answer::Value(40)"),
                 ("calc", ["1 - 2"], "Answer::Error(4)"),
+                ("descent", ["2*(3+4)*5"], "Answer::Value(70)"),
                 ("tokens", ["1+2"],
                  "[Token::Number(1), Token::Plus, Token::Number(2)]")]:
             self.assertEqual(self.compiled(name, *args).stdout.strip(), output, name)
@@ -380,6 +381,44 @@ class RppTests(unittest.TestCase):
                             program + ".c"], check=True)
             done = subprocess.run([program], capture_output=True, text=True)
         self.assertEqual(done.stdout.strip(), "729")
+
+    COUNT = ("fn f(n: u64) -> (r: u64) %s effects {} decreases { n }"
+             " { if n == 0 { 0 } else { f(%s) } }")
+
+    def test_recursion_that_shrinks_is_accepted(self):
+        self.assertEqual(self.panics(self.COUNT % ("", "n - 1")), [])
+
+    def test_recursion_that_does_not_shrink_is_rejected(self):
+        for ensures, argument in [("", "n"), ("", "n / 1"),
+                                  # A false promise must not prove itself.
+                                  ("ensures { false }", "n")]:
+            errors = self.panics(self.COUNT % (ensures, argument))
+            self.assertIn("closer to the end", errors[0], argument)
+
+    def test_mutual_recursion(self):
+        source = (
+            "fn even(n: u64) -> (r: bool) effects {} decreases { 2 * n + %s }"
+            " { if n == 0 { true } else { odd(n - 1) } }"
+            "fn odd(n: u64) -> (r: bool) effects {} decreases { 2 * n }"
+            " { if n == 0 { false } else { even(n - 1) } }")
+        self.assertEqual(self.panics(source % "0"), [])
+        self.assertTrue(self.panics(source % "5"))
+
+    def test_contracts_cannot_recurse(self):
+        _, errors = load(
+            "fn f(n: u64) -> (r: bool) requires { f(n) } effects {}"
+            " decreases { n } { true }")
+        self.assertIn("leads back", errors[0])
+
+    def test_recursive_parser(self):
+        with open("examples/descent.rpp", encoding="utf-8") as handle:
+            source = handle.read()
+        self.assertEqual(self.panics(source), [])
+        functions = parse(source)
+        for text, want in [("2*(3+4)*5", "Value(70)"), (" 1 + 2 * 3 ", "Value(7)"),
+                           ("(1", "Error(2)"), ("(" * 500, "Error(100)")]:
+            result = call(functions, "main", [tuple(text.encode())])
+            self.assertEqual(show(result), "Answer::" + want, text[:20])
 
     def test_proven_programs_never_fail(self):
         """Random programs: whatever is fully proven must run cleanly."""

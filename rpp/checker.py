@@ -1,5 +1,5 @@
 """Static checks: types, names, effects, recursion."""
-from .syntax import RppError
+from .syntax import RppError, calls_in, cycles
 
 EFFECTS = {"alloc", "block", "panic", "diverge", "mmio", "spawn", "net", "fs"}
 
@@ -35,7 +35,7 @@ def settle(node, type_):
 
 def check(functions):
     """Return a list of error messages. Empty means the program passed."""
-    errors, calls = [], {name: set() for name in functions}
+    errors = []
 
     for builtin in ("len", "push", "pop"):
         if builtin in functions:
@@ -43,24 +43,38 @@ def check(functions):
 
     for fn in functions.values():
         try:
-            check_function(fn, functions, calls[fn.name])
+            check_function(fn, functions)
         except RppError as error:
             errors.append(str(error))
 
+    groups = cycles(functions)
     for name, fn in functions.items():
-        seen, todo = set(), list(calls[name])
-        while todo:
-            callee = todo.pop()
-            if callee not in seen:
-                seen.add(callee)
-                todo.extend(calls[callee])
-        if name in seen and "diverge" not in fn.effects:
+        if not groups[name]:
+            continue
+        if "diverge" not in fn.effects and fn.decreases is None:
             errors.append(f"line {fn.line}: {name} is recursive, so it needs "
-                          "the diverge effect (no termination prover yet)")
+                          "decreases or the diverge effect")
+        looping = contract_calls(fn) & groups[name]
+        if looping:
+            errors.append(f"line {fn.line}: a contract in {name} cannot call "
+                          f"{min(looping)}, which leads back to it")
     return errors
 
 
-def check_function(fn, functions, called):
+def contract_calls(fn):
+    """Functions called by a contract or loop clause of fn."""
+    found = calls_in([fn.requires, fn.ensures, fn.decreases])
+    todo = [fn.body]
+    while todo:
+        node = todo.pop()
+        if isinstance(node, tuple) and node and node[0] == "while":
+            found |= calls_in([node[3], node[4]])
+        if isinstance(node, (tuple, list)):
+            todo.extend(node)
+    return found
+
+
+def check_function(fn, functions):
     unknown = fn.effects - EFFECTS
     if unknown:
         raise RppError(fn.line, f"unknown effect: {', '.join(sorted(unknown))}")
@@ -216,7 +230,6 @@ def check_function(fn, functions, called):
             raise RppError(line, f"{name} takes {len(callee.params)} arguments")
         for arg, (_, wanted) in zip(args, callee.params):
             expect(arg, wanted, env, in_contract)
-        called.add(name)
         if in_contract and callee.effects:
             raise RppError(line, f"contracts must be pure, but {name} has effects")
         missing = callee.effects - fn.effects
@@ -321,6 +334,8 @@ def check_function(fn, functions, called):
     params = dict(fn.params)
     for clause in fn.requires:
         expect(clause, "bool", params, True)
+    if fn.decreases:
+        expect(fn.decreases, "u64", params, True)
     for clause in fn.ensures:
         expect(clause, "bool", {**params, fn.result[0]: fn.result[1]}, True)
     if fn.body:

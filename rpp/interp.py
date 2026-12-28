@@ -3,9 +3,13 @@
 Contracts use mathematical integers. Code uses u64 and stops on overflow.
 """
 import operator
+import sys
 from dataclasses import dataclass
 
 from .syntax import RppError
+
+# Each R++ call takes several Python frames.
+sys.setrecursionlimit(max(sys.getrecursionlimit(), 10000))
 
 OPS = {"+": operator.add, "-": operator.sub, "*": operator.mul,
        "/": operator.floordiv, "%": operator.mod,

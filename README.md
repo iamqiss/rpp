@@ -52,6 +52,11 @@ its own source included:
 
     python tools/outline.py examples/outline.rpp
 
+Recursion has to be proven to end. This parser does that without `diverge`:
+
+    python -m rpp build examples/descent.rpp
+    build/descent "2*(3+4)*5"
+
 ## License
 
 [MIT](LICENSE)

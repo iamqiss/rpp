@@ -58,6 +58,7 @@ class Function:
     ensures: list
     effects: set
     body: tuple       # None for extern functions
+    decreases: tuple = None    # the measure of a recursive function
 
 
 def lex(source):
@@ -205,7 +206,8 @@ class Parser:
         self.take(")")
 
         requires, ensures, effects = [], [], None
-        while self.peek[1] in ("requires", "ensures", "effects"):
+        decreases = None
+        while self.peek[1] in ("requires", "ensures", "effects", "decreases"):
             clause = self.take()[1]
             self.take("{")
             if clause == "effects":
@@ -217,6 +219,11 @@ class Parser:
                     if not self.accept(","):
                         self.take("}")
                         break
+            elif clause == "decreases":
+                if decreases is not None:
+                    raise RppError(line, "a function takes one decreases clause")
+                decreases = self.expr()
+                self.take("}")
             else:
                 (requires if clause == "requires" else ensures).append(self.expr())
                 self.take("}")
@@ -228,7 +235,8 @@ class Parser:
             self.take(";")
         else:
             body = self.block()
-        return Function(name, line, params, result, requires, ensures, effects, body)
+        return Function(name, line, params, result, requires, ensures, effects,
+                        body, decreases)
 
     def block(self):
         line = self.take("{")[2]
@@ -398,6 +406,34 @@ class Parser:
                 return ("var", line, text)
             return ("call", line, text, self.items(")"))
         raise RppError(line, f"unexpected {text!r}")
+
+
+def calls_in(node):
+    """Names of the functions called anywhere inside a piece of syntax."""
+    found = set()
+    if isinstance(node, tuple) and node and node[0] == "call":
+        found.add(node[2])
+    if isinstance(node, (tuple, list)):
+        for child in node:
+            found |= calls_in(child)
+    return found
+
+
+def cycles(functions):
+    """For each function, those it can reach that can also reach it back."""
+    direct = {name: calls_in([fn.body, fn.requires, fn.ensures, fn.decreases])
+              & functions.keys() for name, fn in functions.items()}
+    reach = {}
+    for name in functions:
+        seen, todo = set(), list(direct[name])
+        while todo:
+            callee = todo.pop()
+            if callee not in seen:
+                seen.add(callee)
+                todo.extend(direct[callee])
+        reach[name] = seen
+    return {name: {other for other in reach[name] if name in reach[other]}
+            for name in functions}
 
 
 def parse(source):

@@ -38,6 +38,16 @@
   end with `_`. Its arms are either all values or all statements.
 - Enums cannot be compared with `==` or contain themselves.
 
+## Recursion
+- `decreases { n }` before the body gives a function's measure.
+- Every call that can lead back to the function must have a smaller measure
+  than the one the function started with, and not below zero.
+- This is proven or the program is rejected. There is no run-time fallback.
+- Contracts cannot call a function that leads back to their own.
+- Ending is not the same as fitting on the stack, so keep the depth bounded,
+  as `examples/descent.rpp` does. `extern` functions are assumed never to call
+  back into R++.
+
 ## Loops
 - `while cond invariant { .. } decreases { .. } { body }`
 - Each `invariant` must hold before the first test and after every iteration.
@@ -57,7 +67,7 @@
 
 ## Effects
 - A caller must declare every effect of the functions it calls.
-- Any recursive function must declare `diverge`.
+- A recursive function must declare `decreases` or `diverge`.
 
 ## What "proven" means
 - No input that satisfies `requires` can make that check fail, assuming the
