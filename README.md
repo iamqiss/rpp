@@ -43,6 +43,12 @@ trees as the Python one, including for its own source:
     build/selfparser "$(cat examples/selfparser.rpp)"
     python tools/parse.py examples/bank.rpp    # print a tree
 
+The effect checker is written in R++ as well, and imports the parser:
+
+    python tools/effects.py examples/sneaky.rpp
+    python -m rpp build examples/effects.rpp
+    build/effects "$(cat examples/selfparser.rpp examples/effects.rpp)"
+
 The lexer can lex itself:
 
     python -m rpp build examples/lexer.rpp

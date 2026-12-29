@@ -74,17 +74,24 @@ def statement(s):
     return expr(s)    # "when" and "cases"
 
 
-def declarations(source):
-    program = parse(source)
-    found = []
+def declarations(source, folder=None):
+    """What one file declares, leaving out what it imports."""
+    program = parse(source, folder)
+    found = [node("Import", f'"{name}"') for name in program.imports]
     for name, fields in program.structs.items():
+        if name not in program.own:
+            continue
         found.append(node("StructDecl", name,
                           [node("FieldDecl", f, [type_(t)]) for f, t in fields]))
     for name, variants in program.enums.items():
+        if name not in program.own:
+            continue
         found.append(node("EnumDecl", name,
                           [node("VariantDecl", v, [type_(t)] if t else [])
                            for v, t in variants]))
     for fn in program.values():
+        if fn.name not in program.own:
+            continue
         parts = [node("Param", n, [type_(t)]) for n, t in fn.params]
         parts.append(node("Result", fn.result[0], [type_(fn.result[1])]))
         parts += [node("Requires", children=[expr(c)]) for c in fn.requires]

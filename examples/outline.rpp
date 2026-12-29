@@ -8,7 +8,7 @@ enum Tok {
     Brace,     // {
     Close,     // ) or ]
     Shut,      // }
-    Semi, Comma, Assign, Other,
+    Semi, Comma, Assign, Import, Other,
 }
 
 struct Token { tok: Tok, from: u64, to: u64 }
@@ -78,6 +78,7 @@ fn keyword(s: [u64], a: u64, b: u64) -> (tok: Tok)
     else if spells(s, a, b, "requires") || spells(s, a, b, "ensures")
         || spells(s, a, b, "effects") || spells(s, a, b, "invariant")
         || spells(s, a, b, "decreases") { Tok::Clause }
+    else if spells(s, a, b, "import") { Tok::Import }
     else { Tok::Name }
 }
 
@@ -438,14 +439,21 @@ fn outline(s: [u64]) -> (out: Outline)
         invariant { i <= len(tokens) }
         decreases { len(tokens) - i }
     {
-        let step = item(tokens, i);
-        if step.ok {
-            items = push(items, step.item);
-        } else {
-            bad = true;
-            problem = tokens[i].from;
+        match tokens[i].tok {
+            Tok::Import => {    // import "file.rpp";
+                i = if len(tokens) - i >= 3 { i + 3 } else { len(tokens) };
+            }
+            _ => {
+                let step = item(tokens, i);
+                if step.ok {
+                    items = push(items, step.item);
+                } else {
+                    bad = true;
+                    problem = tokens[i].from;
+                }
+                i = step.next;
+            }
         }
-        i = step.next;
     }
     if bad { Outline::Error(problem) } else { Outline::Items(items) }
 }

@@ -1,0 +1,533 @@
+// Checks one rule of R++: a function may only do what it declares. It also
+// finds unknown functions, wrong argument counts, effects inside contracts
+// and recursion with neither decreases nor diverge.
+// Written in R++, on top of the R++ parser.
+import "selfparser.rpp";
+
+enum Rule {
+    UnknownFunction, ArgumentCount, MissingEffect, ImpureContract,
+    ListInContract, NeedsAlloc, UnknownEffect, Endless,
+}
+
+struct Span { from: u64, to: u64 }
+
+struct Problem {
+    rule: Rule,
+    line: u64,
+    within: Span,    // the function at fault
+    name: Span,      // what it called, or the effect it named
+    other: Span,     // the effect it is missing
+    count: u64,      // how many arguments were expected
+}
+
+struct Decl {
+    at: u64,           // its node in the tree
+    name: Span,
+    params: u64,
+    declared: [Span],
+    measured: bool,    // has a decreases clause
+}
+
+struct Edge { from: u64, to: u64 }
+
+struct Summary { functions: u64, problems: [Problem] }
+
+enum Verdict { Checked(Summary), Unreadable(u64) }
+
+// ---- text
+
+fn span_of(n: Node) -> (out: Span)
+    effects {}
+{
+    Span { from: n.from, to: n.to }
+}
+
+fn same(s: [u64], a: Span, b: Span) -> (yes: bool)
+    effects {}
+{
+    same_text(s, a.from, a.to, b.from, b.to)
+}
+
+fn reads(s: [u64], a: Span, word: [u64]) -> (yes: bool)
+    effects {}
+{
+    spells(s, a.from, a.to, word)
+}
+
+fn line_of(s: [u64], at: u64) -> (out: u64)
+    effects {}
+{
+    let mut i = 0;
+    let mut line = 0;
+    while i < at && i < len(s)
+        invariant { i <= len(s) && line <= i }
+        decreases { len(s) - i }
+    {
+        if s[i] == 10 { line = line + 1; }
+        i = i + 1;
+    }
+    if line < len(s) { line + 1 } else { line }
+}
+
+// ---- the tree
+
+// Where the subtree of each node starts.
+fn starts(nodes: [Node]) -> (out: [u64])
+    ensures { len(out) == len(nodes) }
+    effects { alloc }
+{
+    let mut first: [u64] = [];
+    let mut waiting: [u64] = [];    // subtrees that have no parent yet
+    let mut i = 0;
+    while i < len(nodes)
+        invariant { i <= len(nodes) && len(first) == i }
+        decreases { len(nodes) - i }
+    {
+        let mut begin = i;
+        let mut left = nodes[i].count;
+        while left > 0 && len(waiting) > 0
+            decreases { len(waiting) }
+        {
+            begin = waiting[len(waiting) - 1];
+            waiting = pop(waiting);
+            left = left - 1;
+        }
+        first = push(first, begin);
+        waiting = push(waiting, begin);
+        i = i + 1;
+    }
+    first
+}
+
+// The direct children of a node, the last one first.
+fn children(nodes: [Node], first: [u64], parent: u64) -> (out: [u64])
+    effects { alloc }
+{
+    let mut found: [u64] = [];
+    if parent < len(nodes) {
+        let mut left = nodes[parent].count;
+        let mut at = parent;
+        while left > 0 && 0 < at && at <= len(first)
+            decreases { left }
+        {
+            let child = at - 1;
+            found = push(found, child);
+            at = first[child];
+            left = left - 1;
+        }
+    }
+    found
+}
+
+fn is_function(kind: Kind) -> (yes: bool)
+    effects {}
+{
+    match kind { Kind::Function => true, Kind::Extern => true, _ => false }
+}
+
+fn is_contract(kind: Kind) -> (yes: bool)
+    effects {}
+{
+    match kind {
+        Kind::Requires => true,
+        Kind::Ensures => true,
+        Kind::Invariant => true,
+        Kind::Decreases => true,
+        _ => false,
+    }
+}
+
+fn is_int(kind: Kind) -> (yes: bool)
+    effects {}
+{
+    match kind { Kind::Int => true, _ => false }
+}
+
+fn names_in(nodes: [Node], first: [u64], at: u64) -> (out: [Span])
+    effects { alloc }
+{
+    let parts = children(nodes, first, at);
+    let mut found: [Span] = [];
+    let mut i = 0;
+    while i < len(parts)
+        invariant { i <= len(parts) }
+        decreases { len(parts) - i }
+    {
+        let c = parts[i];
+        if c < len(nodes) { found = push(found, span_of(nodes[c])); }
+        i = i + 1;
+    }
+    found
+}
+
+fn declaration(nodes: [Node], first: [u64], at: u64) -> (out: Decl)
+    requires { at < len(nodes) }
+    effects { alloc }
+{
+    let parts = children(nodes, first, at);
+    let mut params = 0;
+    let mut measured = false;
+    let mut effects_: [Span] = [];
+    let mut i = 0;
+    while i < len(parts)
+        invariant { i <= len(parts) && params <= i }
+        decreases { len(parts) - i }
+    {
+        let c = parts[i];
+        if c < len(nodes) {
+            match nodes[c].kind {
+                Kind::Param => { params = params + 1; }
+                Kind::Decreases => { measured = true; }
+                Kind::Effects => { effects_ = names_in(nodes, first, c); }
+                _ => {}
+            }
+        }
+        i = i + 1;
+    }
+    let name = span_of(nodes[at]);
+    Decl { at: at, name: name, params: params, declared: effects_, measured: measured }
+}
+
+fn declarations(nodes: [Node], first: [u64]) -> (out: [Decl])
+    effects { alloc }
+{
+    let mut found: [Decl] = [];
+    let mut i = 0;
+    while i < len(nodes)
+        invariant { i <= len(nodes) }
+        decreases { len(nodes) - i }
+    {
+        if is_function(nodes[i].kind) {
+            found = push(found, declaration(nodes, first, i));
+        }
+        i = i + 1;
+    }
+    found
+}
+
+// ---- lookups
+
+// The declaration called `name`, or len(decls) if there is none.
+fn find(s: [u64], decls: [Decl], name: Span) -> (out: u64)
+    ensures { out <= len(decls) }
+    effects {}
+{
+    let mut i = 0;
+    let mut found = len(decls);
+    while i < len(decls)
+        invariant { i <= len(decls) && found <= len(decls) }
+        decreases { len(decls) - i }
+    {
+        if found == len(decls) && same(s, decls[i].name, name) { found = i; }
+        i = i + 1;
+    }
+    found
+}
+
+fn has_effect(s: [u64], list: [Span], wanted: Span) -> (yes: bool)
+    effects {}
+{
+    let mut i = 0;
+    let mut found = false;
+    while i < len(list)
+        invariant { i <= len(list) }
+        decreases { len(list) - i }
+    {
+        if same(s, list[i], wanted) { found = true; }
+        i = i + 1;
+    }
+    found
+}
+
+fn allows(s: [u64], list: [Span], word: [u64]) -> (yes: bool)
+    effects {}
+{
+    let mut i = 0;
+    let mut found = false;
+    while i < len(list)
+        invariant { i <= len(list) }
+        decreases { len(list) - i }
+    {
+        if reads(s, list[i], word) { found = true; }
+        i = i + 1;
+    }
+    found
+}
+
+fn known_effect(s: [u64], e: Span) -> (yes: bool)
+    effects {}
+{
+    reads(s, e, "alloc") || reads(s, e, "block") || reads(s, e, "panic")
+        || reads(s, e, "diverge") || reads(s, e, "mmio")
+        || reads(s, e, "spawn") || reads(s, e, "net") || reads(s, e, "fs")
+}
+
+fn problem(s: [u64], rule: Rule, within: Span, name: Span, other: Span, count: u64) -> (out: Problem)
+    effects {}
+{
+    // Report the line of what was named.
+    let line = line_of(s, name.from);
+    Problem { rule: rule, line: line, within: within, name: name, other: other, count: count }
+}
+
+// ---- the rules
+
+fn check_call(s: [u64], decls: [Decl], caller: Decl, call: Node, contract: bool, found: [Problem]) -> (out: [Problem])
+    effects { alloc }
+{
+    let name = span_of(call);
+    let none = Span { from: 0, to: 0 };
+    let me = caller.name;
+    let mut out = found;
+    if reads(s, name, "len") || reads(s, name, "pop") {
+        if call.count != 1 {
+            out = push(out, problem(s, Rule::ArgumentCount, me, name, none, 1));
+        }
+    } else if reads(s, name, "push") {
+        if call.count != 2 {
+            out = push(out, problem(s, Rule::ArgumentCount, me, name, none, 2));
+        } else if contract {
+            out = push(out, problem(s, Rule::ListInContract, me, name, none, 0));
+        } else if !allows(s, caller.declared, "alloc") {
+            out = push(out, problem(s, Rule::NeedsAlloc, me, name, none, 0));
+        }
+    } else {
+        let j = find(s, decls, name);
+        if j < len(decls) {
+            let callee = decls[j];
+            if call.count != callee.params {
+                out = push(out, problem(s, Rule::ArgumentCount, me, name, none, callee.params));
+            }
+            if contract && len(callee.declared) > 0 {
+                out = push(out, problem(s, Rule::ImpureContract, me, name, none, 0));
+            }
+            let mut k = 0;
+            while k < len(callee.declared)
+                invariant { k <= len(callee.declared) }
+                decreases { len(callee.declared) - k }
+            {
+                let needed = callee.declared[k];
+                if !has_effect(s, caller.declared, needed) {
+                    out = push(out, problem(s, Rule::MissingEffect, me, name, needed, 0));
+                }
+                k = k + 1;
+            }
+        } else {
+            out = push(out, problem(s, Rule::UnknownFunction, me, name, none, 0));
+        }
+    }
+    out
+}
+
+// Which stretches of a function's nodes belong to contracts.
+fn contract_ranges(nodes: [Node], first: [u64], from: u64, to: u64) -> (out: [Edge])
+    effects { alloc }
+{
+    let mut found: [Edge] = [];
+    let mut i = from;
+    while i < to && i < len(nodes) && i < len(first)
+        invariant { from <= i }
+        decreases { len(nodes) - i }
+    {
+        if is_contract(nodes[i].kind) {
+            found = push(found, Edge { from: first[i], to: i });
+        }
+        i = i + 1;
+    }
+    found
+}
+
+fn inside(ranges: [Edge], at: u64) -> (yes: bool)
+    effects {}
+{
+    let mut i = 0;
+    let mut found = false;
+    while i < len(ranges)
+        invariant { i <= len(ranges) }
+        decreases { len(ranges) - i }
+    {
+        if ranges[i].from <= at && at <= ranges[i].to { found = true; }
+        i = i + 1;
+    }
+    found
+}
+
+// Is this a list of plain numbers, which needs no memory?
+fn constant(nodes: [Node], first: [u64], at: u64) -> (yes: bool)
+    effects { alloc }
+{
+    let parts = children(nodes, first, at);
+    let mut i = 0;
+    let mut plain = true;
+    while i < len(parts)
+        invariant { i <= len(parts) }
+        decreases { len(parts) - i }
+    {
+        let c = parts[i];
+        if c < len(nodes) && !is_int(nodes[c].kind) { plain = false; }
+        i = i + 1;
+    }
+    plain
+}
+
+fn check_function(s: [u64], nodes: [Node], first: [u64], decls: [Decl], me: Decl, found: [Problem]) -> (out: [Problem])
+    effects { alloc }
+{
+    let mut out = found;
+    let none = Span { from: 0, to: 0 };
+    let mut e = 0;
+    while e < len(me.declared)
+        invariant { e <= len(me.declared) }
+        decreases { len(me.declared) - e }
+    {
+        if !known_effect(s, me.declared[e]) {
+            out = push(out, problem(s, Rule::UnknownEffect, me.name, me.declared[e], none, 0));
+        }
+        e = e + 1;
+    }
+    let begin = if me.at < len(first) { first[me.at] } else { me.at };
+    let ranges = contract_ranges(nodes, first, begin, me.at);
+    let mut i = begin;
+    while i < me.at && i < len(nodes)
+        invariant { begin <= i }
+        decreases { len(nodes) - i }
+    {
+        match nodes[i].kind {
+            Kind::Call => {
+                out = check_call(s, decls, me, nodes[i], inside(ranges, i), out);
+            }
+            Kind::Array => {
+                if !constant(nodes, first, i) {
+                    let where_ = span_of(nodes[i]);
+                    if inside(ranges, i) {
+                        out = push(out, problem(s, Rule::ListInContract, me.name, where_, none, 0));
+                    } else if !allows(s, me.declared, "alloc") {
+                        out = push(out, problem(s, Rule::NeedsAlloc, me.name, where_, none, 0));
+                    }
+                }
+            }
+            _ => {}
+        }
+        i = i + 1;
+    }
+    out
+}
+
+// ---- recursion
+
+fn calls_of(s: [u64], nodes: [Node], first: [u64], decls: [Decl]) -> (out: [Edge])
+    effects { alloc }
+{
+    let mut edges: [Edge] = [];
+    let mut k = 0;
+    while k < len(decls)
+        invariant { k <= len(decls) }
+        decreases { len(decls) - k }
+    {
+        let at = decls[k].at;
+        let mut i = if at < len(first) { first[at] } else { at };
+        while i < at && i < len(nodes)
+            decreases { len(nodes) - i }
+        {
+            match nodes[i].kind {
+                Kind::Call => {
+                    let j = find(s, decls, span_of(nodes[i]));
+                    if j < len(decls) { edges = push(edges, Edge { from: k, to: j }); }
+                }
+                _ => {}
+            }
+            i = i + 1;
+        }
+        k = k + 1;
+    }
+    edges
+}
+
+fn contains(list: [u64], wanted: u64) -> (yes: bool)
+    effects {}
+{
+    let mut i = 0;
+    let mut found = false;
+    while i < len(list)
+        invariant { i <= len(list) }
+        decreases { len(list) - i }
+    {
+        if list[i] == wanted { found = true; }
+        i = i + 1;
+    }
+    found
+}
+
+// Can function k call its way back to itself? A shortest way round visits no
+// function twice, so `rounds` steps are enough.
+fn reaches_itself(edges: [Edge], k: u64, rounds: u64) -> (yes: bool)
+    effects { alloc }
+{
+    let mut frontier: [u64] = [k];
+    let mut seen: [u64] = [];
+    let mut found = false;
+    let mut round = 0;
+    while round < rounds && len(frontier) > 0 && !found
+        decreases { rounds - round }
+    {
+        let mut further: [u64] = [];
+        let mut e = 0;
+        while e < len(edges)
+            invariant { e <= len(edges) }
+            decreases { len(edges) - e }
+        {
+            let edge = edges[e];
+            if contains(frontier, edge.from) {
+                if edge.to == k {
+                    found = true;
+                } else if !contains(seen, edge.to) {
+                    seen = push(seen, edge.to);
+                    further = push(further, edge.to);
+                }
+            }
+            e = e + 1;
+        }
+        frontier = further;
+        round = round + 1;
+    }
+    found
+}
+
+fn check_program(s: [u64], nodes: [Node]) -> (out: Summary)
+    effects { alloc }
+{
+    let first = starts(nodes);
+    let decls = declarations(nodes, first);
+    let edges = calls_of(s, nodes, first, decls);
+    let none = Span { from: 0, to: 0 };
+    let mut problems: [Problem] = [];
+    let mut k = 0;
+    while k < len(decls)
+        invariant { k <= len(decls) }
+        decreases { len(decls) - k }
+    {
+        let me = decls[k];
+        problems = check_function(s, nodes, first, decls, me, problems);
+        if !me.measured && !allows(s, me.declared, "diverge")
+            && reaches_itself(edges, k, len(decls)) {
+            problems = push(problems, problem(s, Rule::Endless, me.name, me.name, none, 0));
+        }
+        k = k + 1;
+    }
+    Summary { functions: len(decls), problems: problems }
+}
+
+fn check_source(s: [u64]) -> (out: Verdict)
+    effects { alloc }
+{
+    match parse_program(s) {
+        Output::Tree(nodes) => Verdict::Checked(check_program(s, nodes)),
+        Output::Error(at) => Verdict::Unreadable(at),
+    }
+}
+
+fn main(input: [u64]) -> (out: Verdict)
+    effects { alloc }
+{
+    check_source(input)
+}

@@ -12,6 +12,8 @@ from rpp.checker import check
 from rpp.interp import call, show
 from rpp.prover import panic_errors, verify
 from rpp.syntax import RppError, lex, parse
+from tools.effects import load as load_effects
+from tools.effects import messages
 from tools.outline import load as load_outline
 from tools.outline import outline
 from tools.parse import build, parse_with_rpp
@@ -131,12 +133,14 @@ TAGS = {"let": "Let", "assign": "Assign", "while": "While",
 
 def outline_from_python(source):
     """What the Python parser sees, in the form the R++ reader reports."""
-    program = parse(source)
+    program = parse(source, "examples")
     found = [("Struct", name, len(fields), ())
-             for name, fields in program.structs.items()]
+             for name, fields in program.structs.items() if name in program.own]
     found += [("Enum", name, len(variants), ())
-              for name, variants in program.enums.items()]
+              for name, variants in program.enums.items() if name in program.own]
     for fn in program.values():
+        if fn.name not in program.own:
+            continue
         body = ()
         if fn.body is not None:
             _, _, statements, value = fn.body
@@ -230,7 +234,53 @@ class FullParserTests(unittest.TestCase):
                 with open(path, "rb") as handle:
                     data = handle.read()
                 self.assertEqual(sorted(build(nodes, data)),
-                                 sorted(declarations(data.decode())), path)
+                                 sorted(declarations(data.decode(), "examples")),
+                                 path)
+
+
+def messages_from_python(source):
+    found = [error.split(": ", 1) for error in check(parse(source))]
+    return {(int(line.split()[1]), message) for line, message in found}
+
+
+class EffectCheckerTests(unittest.TestCase):
+    """The effect checker written in R++ must agree with the Python one."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.checker = load_effects()
+
+    def test_it_is_panic_free_and_always_ends(self):
+        self.assertEqual(panic_errors(self.checker, verify(self.checker)), [])
+
+    def test_agrees_with_python_on_broken_rules(self):
+        head = ("extern fn send(a: u64) -> (r: u64) effects { net };\n")
+        for body, effects, extra in [
+                ("send(a)", "net", ""), ("send(a)", "", ""),
+                ("len(push([1], a))", "", ""), ("len([a])", "alloc", ""),
+                ("len([1, 2])", "", ""), ("ghost(a)", "", ""),
+                ("send(a, a)", "net", ""), ("f(a)", "", ""),
+                ("f(a)", "diverge", ""), ("a", "magic", ""),
+                ("a", "net", " requires { send(a) == 0 }"),
+                ("a", "alloc", " requires { len([a]) == 1 }")]:
+            source = (head + "fn f(a: u64) -> (r: u64)%s effects { %s } { %s }\n"
+                      % (extra, effects, body))
+            self.assertEqual(set(messages(self.checker, source)),
+                             messages_from_python(source), source)
+
+    @unittest.skipUnless(find_compiler(), "no C compiler")
+    def test_compiled_checks_itself(self):
+        source = read("examples/selfparser.rpp") + read("examples/effects.rpp")
+        with tempfile.TemporaryDirectory() as folder:
+            program = os.path.join(folder, "effects")
+            for suffix, text in zip((".h", ".c"), generate(self.checker, "effects")):
+                with open(program + suffix, "w", encoding="utf-8") as out:
+                    out.write(text)
+            subprocess.run([find_compiler(), "-std=c11", "-o", program,
+                            program + ".c"], check=True)
+            done = subprocess.run([program, source], capture_output=True,
+                                  text=True, check=True)
+        self.assertIn("problems: [] })", done.stdout)
 
 
 if __name__ == "__main__":

@@ -19,7 +19,8 @@
 - [x] 6f. An outline reader in R++: every declaration and statement
 - [x] 6g. Recursion that is proven to end
 - [x] 6h. The full parser, written in R++
-- [ ] 6i. The type and effect checker, written in R++
+- [x] 6i. Imports, and the effect checker written in R++
+- [ ] 6j. The type checker, written in R++
 - [ ] 6. Self-hosting: rewrite R++ in R++ (needs the steps above)
 
 Later: the bare-metal profile, then the hosted profile.

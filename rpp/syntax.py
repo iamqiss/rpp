@@ -1,4 +1,5 @@
 """Lexer and parser. Expressions are tuples: (kind, line, ...)."""
+import os
 import re
 from dataclasses import dataclass
 
@@ -31,6 +32,8 @@ class Program(dict):
         self.structs = {}    # name -> [(field, type)]
         self.enums = {}      # name -> [(variant, payload type or None)]
         self.order = []      # type names as declared
+        self.imports = []    # what the main file imports
+        self.own = set()     # names the main file declares itself
 
     @property
     def types(self):
@@ -80,9 +83,9 @@ def lex(source):
 
 
 class Parser:
-    def __init__(self, source):
+    def __init__(self, source, program=None):
         self.tokens, self.i = lex(source), 0
-        self.declared = Program()
+        self.declared = Program() if program is None else program
         # Knowing every type name up front tells "Name {" apart from "if x {".
         names = [(word[1], name[1])
                  for word, name in zip(self.tokens, self.tokens[1:])
@@ -107,19 +110,37 @@ class Parser:
             return True
         return False
 
-    def program(self):
+    def imports(self):
+        """The `import "file.rpp";` lines at the top of a file."""
+        found = []
+        while self.peek[1] == "import" and self.tokens[self.i + 1][0] == "str":
+            self.i += 1
+            _, text, line = self.take()
+            self.take(";")
+            found.append((text[1:-1], line))
+        return found
+
+    def program(self, imported=False):
         functions = self.declared
+        self.struct_names |= functions.structs.keys()
+        self.enum_names |= functions.enums.keys()
         while self.peek[0] != "eof":
+            before = len(functions.order)
             if self.accept("struct"):
                 self.struct()
-                continue
-            if self.accept("enum"):
+            elif self.accept("enum"):
                 self.enum()
-                continue
-            fn = self.function()
-            if fn.name in functions:
-                raise RppError(fn.line, f"function {fn.name} is defined twice")
-            functions[fn.name] = fn
+            else:
+                fn = self.function()
+                if imported and fn.name == "main":
+                    continue    # only the main file's main counts
+                if fn.name in functions:
+                    raise RppError(fn.line, f"function {fn.name} is defined twice")
+                functions[fn.name] = fn
+                if not imported:
+                    functions.own.add(fn.name)
+            if not imported:
+                functions.own.update(functions.order[before:])
         return functions
 
     def type_name(self):
@@ -436,5 +457,25 @@ def cycles(functions):
             for name in functions}
 
 
-def parse(source):
-    return Parser(source).program()
+def parse(source, folder=None):
+    """The program in source, with its imports, which are found in folder."""
+    program, done = Program(), set()
+
+    def load(text, folder, chain):
+        parser = Parser(text, program)
+        for name, line in parser.imports():
+            if folder is None:
+                raise RppError(line, "imports only work when reading a file")
+            path = os.path.normpath(os.path.join(folder, name))
+            if path in chain:
+                raise RppError(line, f"{name} ends up importing itself")
+            if not chain:
+                program.imports.append(name)
+            if path not in done:
+                done.add(path)
+                with open(path, encoding="utf-8") as handle:
+                    load(handle.read(), os.path.dirname(path), chain | {path})
+        parser.program(imported=bool(chain))
+
+    load(source, folder, frozenset())
+    return program

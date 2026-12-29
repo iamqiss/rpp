@@ -18,7 +18,7 @@ from rpp.syntax import parse         # noqa: E402
 NAMED = {"Int", "Bool", "Var", "Binary", "Call", "Field", "Struct", "Init",
          "Variant", "Name", "Arm", "Let", "LetMut", "Assign", "Type",
          "StructDecl", "FieldDecl", "EnumDecl", "VariantDecl", "Function",
-         "Extern", "Param", "Result"}
+         "Extern", "Param", "Result", "Import"}
 # The order in which a function's parts are listed.
 PARTS = ["Param", "Result", "Requires", "Ensures", "Effects", "Decreases",
          "Block", "ValueBlock"]

@@ -7,7 +7,7 @@ enum Kind {
     Variant, Name, Match, Cases, Arm, If, When, Block, ValueBlock,
     Let, LetMut, Assign, While, Invariant, Decreases, Type,
     StructDecl, FieldDecl, EnumDecl, VariantDecl,
-    Function, Extern, Param, Result, Requires, Ensures, Effects,
+    Function, Extern, Param, Result, Requires, Ensures, Effects, Import,
 }
 
 struct Node { kind: Kind, from: u64, to: u64, count: u64 }
@@ -1191,6 +1191,29 @@ fn function(t: [Token], at: u64, nodes: [Node]) -> (out: Parsed)
     Parsed { ok: good, next: end, nodes: made, unit: true }
 }
 
+// import "file.rpp";
+fn import_line(t: [Token], at: u64, nodes: [Node]) -> (out: Parsed)
+    requires { at < len(t) && 1 < len(t) - at }
+    ensures { at <= out.next && out.next <= len(t) }
+    ensures { !out.ok || at < out.next }
+    effects { alloc }
+{
+    let semi = expect(t, at + 2, 59);
+    let made = push(nodes, node(Kind::Import, t, at + 1, 0));
+    Parsed { ok: semi.ok, next: semi.next, nodes: made, unit: true }
+}
+
+fn is_import(s: [u64], t: [Token], at: u64) -> (yes: bool)
+    ensures { !yes || at < len(t) && 1 < len(t) - at }
+    effects {}
+{
+    if at < len(t) && 1 < len(t) - at {
+        spells(s, t[at].from, t[at].to, "import") && t[at + 1].code == 3
+    } else {
+        false
+    }
+}
+
 fn parse_program(s: [u64]) -> (out: Output)
     effects { alloc }
 {
@@ -1204,7 +1227,9 @@ fn parse_program(s: [u64]) -> (out: Output)
         decreases { len(t) - i + (if ok { 1 } else { 0 }) }
     {
         let code = peek(t, i);
-        let item = if code == 302 || code == 303 {
+        let item = if is_import(s, t, i) {
+            import_line(t, i, nodes)
+        } else if code == 302 || code == 303 {
             type_declaration(t, i, nodes)
         } else {
             function(t, i, nodes)

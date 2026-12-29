@@ -46,7 +46,8 @@ def main(argv):
     path = argv[1]
     try:
         with open(path, encoding="utf-8") as handle:
-            functions = parse(handle.read())
+            functions = parse(handle.read(),
+                              os.path.dirname(os.path.abspath(path)))
         errors = check(functions)
         if not errors:
             results = verify(functions)

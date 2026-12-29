@@ -59,6 +59,11 @@
 - An `if` without a value is a statement. Outer variables can be assigned in
   statements, not inside an `if` that produces a value.
 
+## Imports
+- `import "file.rpp";` at the top of a file brings in that file's functions and
+  types, but not its `main`. The path is relative to the importing file.
+- All names share one space, so no two files may declare the same one.
+
 ## Contracts
 - Arithmetic in `requires` and `ensures` uses mathematical integers, so it
   never wraps or overflows.

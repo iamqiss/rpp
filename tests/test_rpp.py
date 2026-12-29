@@ -426,6 +426,24 @@ class RppTests(unittest.TestCase):
         self.assertTrue(self.proven(source % "a - 10"))
         self.assertFalse(self.proven(source % "a"))
 
+    def test_imports(self):
+        with tempfile.TemporaryDirectory() as folder:
+            def write(name, text):
+                with open(os.path.join(folder, name), "w") as out:
+                    out.write(text)
+
+            write("lib.rpp", "struct P { x: u64 }"
+                  "fn get(p: P) -> (r: u64) effects {} { p.x }"
+                  "fn main() -> (r: u64) effects {} { 0 }")
+            write("loop.rpp", 'import "loop.rpp";')
+            functions = parse('import "lib.rpp";\n'
+                              "fn main() -> (r: u64) effects {} { get(P { x: 42 }) }",
+                              folder)
+            self.assertEqual(check(functions), [])
+            self.assertEqual(call(functions, "main", []), 42)
+            with self.assertRaises(RppError):
+                parse('import "loop.rpp";', folder)
+
     def test_proven_programs_never_fail(self):
         """Random programs: whatever is fully proven must run cleanly."""
         rng = random.Random(1)
