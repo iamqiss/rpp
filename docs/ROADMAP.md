@@ -20,7 +20,10 @@
 - [x] 6g. Recursion that is proven to end
 - [x] 6h. The full parser, written in R++
 - [x] 6i. Imports, and the effect checker written in R++
-- [ ] 6j. The type checker, written in R++
+- [x] 6j. File access and text output
+- [ ] 6k. The type checker, written in R++
+- [ ] 6l. The C backend, written in R++: self-hosting without the prover
+- [ ] 6m. The prover, written in R++
 - [ ] 6. Self-hosting: rewrite R++ in R++ (needs the steps above)
 
 Later: the bare-metal profile, then the hosted profile.

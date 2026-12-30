@@ -75,6 +75,11 @@ def main(argv):
             return 1
         args = [tuple(text.encode("utf-8", "surrogateescape")) for text in given]
         result = call(functions, "main", args)
+        if "io" in entry.effects and entry.result[1] in ("u64", "bool"):
+            # A main that prints for itself returns the exit status.
+            if entry.result[1] == "bool":
+                return 0 if result else 1
+            return min(result, 255)
         print(show(result))
         return 0
     except RecursionError:

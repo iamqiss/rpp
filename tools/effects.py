@@ -42,14 +42,12 @@ def messages(checker, source):
     if verdict.name == "Unreadable":
         raise ValueError(f"cannot parse the program at byte {verdict.payload}")
 
-    def text(span):
-        return data[span.fields["from"]:span.fields["to"]].decode()
-
     found, missing = [], {}
     for problem in verdict.payload.fields["problems"]:
         f = problem.fields
-        rule, line = f["rule"].name, f["line"]
-        within, name, other = text(f["within"]), text(f["name"]), text(f["other"])
+        rule, line = f["rule"].name, data[:f["at"]].count(b"\n") + 1
+        within, name, other = (bytes(f[key]).decode()
+                               for key in ("within", "name", "effect"))
         if rule == "MissingEffect":    # one message for all that are missing
             missing.setdefault((line, within, name), set()).add(other)
         elif rule == "ArgumentCount":

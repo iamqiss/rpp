@@ -1,7 +1,7 @@
 """Static checks: types, names, effects, recursion."""
-from .syntax import RppError, calls_in, cycles
+from .syntax import BUILTINS, RESERVED, RppError, calls_in, cycles
 
-EFFECTS = {"alloc", "block", "panic", "diverge", "mmio", "spawn", "net", "fs"}
+EFFECTS = {"alloc", "block", "panic", "diverge", "mmio", "spawn", "net", "fs", "io"}
 
 
 def has_statements(node):
@@ -37,7 +37,7 @@ def check(functions):
     """Return a list of error messages. Empty means the program passed."""
     errors = []
 
-    for builtin in ("len", "push", "pop"):
+    for builtin in RESERVED:
         if builtin in functions:
             errors.append(f"line {functions[builtin].line}: {builtin} is built in")
 
@@ -202,6 +202,19 @@ def check_function(fn, functions):
                 raise RppError(line, "len takes 1 argument")
             list_of(args[0], env, in_contract)
             return "u64"
+        if name in BUILTINS:
+            wanted, result, needs = BUILTINS[name]
+            if len(args) != len(wanted):
+                raise RppError(line, f"{name} takes {len(wanted)} arguments")
+            for arg, type_ in zip(args, wanted):
+                expect(arg, type_, env, in_contract)
+            if in_contract:
+                raise RppError(line, f"contracts must be pure, but {name} has effects")
+            missing = needs - fn.effects
+            if missing:
+                raise RppError(line, f"{fn.name} calls {name} but does not declare: "
+                                     f"{', '.join(sorted(missing))}")
+            return result
         if name == "pop":
             if len(args) != 1:
                 raise RppError(line, "pop takes 1 list")

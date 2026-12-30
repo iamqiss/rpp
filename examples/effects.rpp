@@ -1,7 +1,8 @@
 // Checks one rule of R++: a function may only do what it declares. It also
 // finds unknown functions, wrong argument counts, effects inside contracts
 // and recursion with neither decreases nor diverge.
-// Written in R++, on top of the R++ parser.
+// Written in R++, on top of the R++ parser. Give it the path of a file:
+//   build/effects examples/sneaky.rpp
 import "selfparser.rpp";
 
 enum Rule {
@@ -13,11 +14,11 @@ struct Span { from: u64, to: u64 }
 
 struct Problem {
     rule: Rule,
-    line: u64,
-    within: Span,    // the function at fault
-    name: Span,      // what it called, or the effect it named
-    other: Span,     // the effect it is missing
-    count: u64,      // how many arguments were expected
+    at: u64,          // where in the source
+    within: [u64],    // the function at fault
+    name: [u64],      // what it called, or the effect it named
+    effect: [u64],    // the effect it is missing
+    count: u64,       // how many arguments were expected
 }
 
 struct Decl {
@@ -33,6 +34,14 @@ struct Edge { from: u64, to: u64 }
 struct Summary { functions: u64, problems: [Problem] }
 
 enum Verdict { Checked(Summary), Unreadable(u64) }
+
+// A file and everything it imports, joined into one source.
+struct Loaded {
+    ok: bool,
+    source: [u64],
+    names: [[u64]],    // the files, in the order they were joined
+    starts: [u64],     // where each one begins
+}
 
 // ---- text
 
@@ -54,19 +63,59 @@ fn reads(s: [u64], a: Span, word: [u64]) -> (yes: bool)
     spells(s, a.from, a.to, word)
 }
 
-fn line_of(s: [u64], at: u64) -> (out: u64)
-    effects {}
+fn text(s: [u64], a: Span) -> (out: [u64])
+    effects { alloc }
 {
-    let mut i = 0;
-    let mut line = 0;
-    while i < at && i < len(s)
-        invariant { i <= len(s) && line <= i }
+    let mut found: [u64] = [];
+    let mut i = a.from;
+    while i < a.to && i < len(s)
         decreases { len(s) - i }
     {
-        if s[i] == 10 { line = line + 1; }
+        found = push(found, s[i]);
         i = i + 1;
     }
-    if line < len(s) { line + 1 } else { line }
+    found
+}
+
+fn join(a: [u64], b: [u64]) -> (out: [u64])
+    effects { alloc }
+{
+    let mut whole = a;
+    let mut i = 0;
+    while i < len(b)
+        invariant { i <= len(b) }
+        decreases { len(b) - i }
+    {
+        whole = push(whole, b[i]);
+        i = i + 1;
+    }
+    whole
+}
+
+// A number written out in decimal.
+fn digits(n: u64) -> (out: [u64])
+    effects { alloc }
+{
+    let mut backwards: [u64] = [];
+    let mut left = n;
+    let mut more = true;
+    while more
+        decreases { left + (if more { 1 } else { 0 }) }
+    {
+        backwards = push(backwards, 48 + left % 10);
+        left = left / 10;
+        more = left > 0;
+    }
+    let mut written: [u64] = [];
+    let mut i = len(backwards);
+    while i > 0
+        invariant { i <= len(backwards) }
+        decreases { i }
+    {
+        i = i - 1;
+        written = push(written, backwards[i]);
+    }
+    written
 }
 
 // ---- the tree
@@ -260,60 +309,94 @@ fn known_effect(s: [u64], e: Span) -> (yes: bool)
     reads(s, e, "alloc") || reads(s, e, "block") || reads(s, e, "panic")
         || reads(s, e, "diverge") || reads(s, e, "mmio")
         || reads(s, e, "spawn") || reads(s, e, "net") || reads(s, e, "fs")
+        || reads(s, e, "io")
 }
 
-fn problem(s: [u64], rule: Rule, within: Span, name: Span, other: Span, count: u64) -> (out: Problem)
-    effects {}
+fn problem(s: [u64], rule: Rule, within: Span, name: Span, effect: [u64], count: u64) -> (out: Problem)
+    effects { alloc }
 {
-    // Report the line of what was named.
-    let line = line_of(s, name.from);
-    Problem { rule: rule, line: line, within: within, name: name, other: other, count: count }
+    let caller = text(s, within);
+    let named = text(s, name);
+    Problem { rule: rule, at: name.from, within: caller, name: named, effect: effect, count: count }
 }
 
 // ---- the rules
+
+fn require(s: [u64], caller: Decl, name: Span, effect: [u64], found: [Problem]) -> (out: [Problem])
+    effects { alloc }
+{
+    let mut out = found;
+    if !allows(s, caller.declared, effect) {
+        out = push(out, problem(s, Rule::MissingEffect, caller.name, name, effect, 0));
+    }
+    out
+}
+
+fn arity(s: [u64], caller: Decl, call: Node, wanted: u64, found: [Problem]) -> (out: [Problem])
+    effects { alloc }
+{
+    let mut out = found;
+    if call.count != wanted {
+        out = push(out, problem(s, Rule::ArgumentCount, caller.name, span_of(call), "", wanted));
+    }
+    out
+}
+
+// read_file, write_file and print come with the language.
+fn check_native(s: [u64], caller: Decl, call: Node, contract: bool, found: [Problem]) -> (out: [Problem])
+    effects { alloc }
+{
+    let name = span_of(call);
+    let writes = reads(s, name, "write_file");
+    let mut out = arity(s, caller, call, if writes { 2 } else { 1 }, found);
+    if contract {
+        out = push(out, problem(s, Rule::ImpureContract, caller.name, name, "", 0));
+    } else if reads(s, name, "print") {
+        out = require(s, caller, name, "io", out);
+    } else {
+        if !writes { out = require(s, caller, name, "alloc", out); }
+        out = require(s, caller, name, "fs", out);
+    }
+    out
+}
 
 fn check_call(s: [u64], decls: [Decl], caller: Decl, call: Node, contract: bool, found: [Problem]) -> (out: [Problem])
     effects { alloc }
 {
     let name = span_of(call);
-    let none = Span { from: 0, to: 0 };
     let me = caller.name;
     let mut out = found;
     if reads(s, name, "len") || reads(s, name, "pop") {
-        if call.count != 1 {
-            out = push(out, problem(s, Rule::ArgumentCount, me, name, none, 1));
-        }
+        out = arity(s, caller, call, 1, out);
     } else if reads(s, name, "push") {
-        if call.count != 2 {
-            out = push(out, problem(s, Rule::ArgumentCount, me, name, none, 2));
-        } else if contract {
-            out = push(out, problem(s, Rule::ListInContract, me, name, none, 0));
-        } else if !allows(s, caller.declared, "alloc") {
-            out = push(out, problem(s, Rule::NeedsAlloc, me, name, none, 0));
+        out = arity(s, caller, call, 2, out);
+        if call.count == 2 && contract {
+            out = push(out, problem(s, Rule::ListInContract, me, name, "", 0));
+        } else if call.count == 2 && !allows(s, caller.declared, "alloc") {
+            out = push(out, problem(s, Rule::NeedsAlloc, me, name, "", 0));
         }
+    } else if reads(s, name, "read_file") || reads(s, name, "write_file")
+        || reads(s, name, "print") {
+        out = check_native(s, caller, call, contract, out);
     } else {
         let j = find(s, decls, name);
         if j < len(decls) {
             let callee = decls[j];
-            if call.count != callee.params {
-                out = push(out, problem(s, Rule::ArgumentCount, me, name, none, callee.params));
-            }
+            out = arity(s, caller, call, callee.params, out);
             if contract && len(callee.declared) > 0 {
-                out = push(out, problem(s, Rule::ImpureContract, me, name, none, 0));
+                out = push(out, problem(s, Rule::ImpureContract, me, name, "", 0));
             }
             let mut k = 0;
             while k < len(callee.declared)
                 invariant { k <= len(callee.declared) }
                 decreases { len(callee.declared) - k }
             {
-                let needed = callee.declared[k];
-                if !has_effect(s, caller.declared, needed) {
-                    out = push(out, problem(s, Rule::MissingEffect, me, name, needed, 0));
-                }
+                let needed = text(s, callee.declared[k]);
+                out = require(s, caller, name, needed, out);
                 k = k + 1;
             }
         } else {
-            out = push(out, problem(s, Rule::UnknownFunction, me, name, none, 0));
+            out = push(out, problem(s, Rule::UnknownFunction, me, name, "", 0));
         }
     }
     out
@@ -374,14 +457,13 @@ fn check_function(s: [u64], nodes: [Node], first: [u64], decls: [Decl], me: Decl
     effects { alloc }
 {
     let mut out = found;
-    let none = Span { from: 0, to: 0 };
     let mut e = 0;
     while e < len(me.declared)
         invariant { e <= len(me.declared) }
         decreases { len(me.declared) - e }
     {
         if !known_effect(s, me.declared[e]) {
-            out = push(out, problem(s, Rule::UnknownEffect, me.name, me.declared[e], none, 0));
+            out = push(out, problem(s, Rule::UnknownEffect, me.name, me.declared[e], "", 0));
         }
         e = e + 1;
     }
@@ -400,9 +482,9 @@ fn check_function(s: [u64], nodes: [Node], first: [u64], decls: [Decl], me: Decl
                 if !constant(nodes, first, i) {
                     let where_ = span_of(nodes[i]);
                     if inside(ranges, i) {
-                        out = push(out, problem(s, Rule::ListInContract, me.name, where_, none, 0));
+                        out = push(out, problem(s, Rule::ListInContract, me.name, where_, "", 0));
                     } else if !allows(s, me.declared, "alloc") {
-                        out = push(out, problem(s, Rule::NeedsAlloc, me.name, where_, none, 0));
+                        out = push(out, problem(s, Rule::NeedsAlloc, me.name, where_, "", 0));
                     }
                 }
             }
@@ -499,7 +581,6 @@ fn check_program(s: [u64], nodes: [Node]) -> (out: Summary)
     let first = starts(nodes);
     let decls = declarations(nodes, first);
     let edges = calls_of(s, nodes, first, decls);
-    let none = Span { from: 0, to: 0 };
     let mut problems: [Problem] = [];
     let mut k = 0;
     while k < len(decls)
@@ -510,7 +591,7 @@ fn check_program(s: [u64], nodes: [Node]) -> (out: Summary)
         problems = check_function(s, nodes, first, decls, me, problems);
         if !me.measured && !allows(s, me.declared, "diverge")
             && reaches_itself(edges, k, len(decls)) {
-            problems = push(problems, problem(s, Rule::Endless, me.name, me.name, none, 0));
+            problems = push(problems, problem(s, Rule::Endless, me.name, me.name, "", 0));
         }
         k = k + 1;
     }
@@ -526,8 +607,220 @@ fn check_source(s: [u64]) -> (out: Verdict)
     }
 }
 
-fn main(input: [u64]) -> (out: Verdict)
+// ---- reading files
+
+fn equal(a: [u64], b: [u64]) -> (yes: bool)
+    effects {}
+{
+    let mut same_so_far = len(a) == len(b);
+    let mut i = 0;
+    while i < len(a) && i < len(b)
+        invariant { i <= len(a) }
+        decreases { len(a) - i }
+    {
+        if a[i] != b[i] { same_so_far = false; }
+        i = i + 1;
+    }
+    same_so_far
+}
+
+fn listed(names: [[u64]], wanted: [u64]) -> (yes: bool)
+    effects {}
+{
+    let mut i = 0;
+    let mut found = false;
+    while i < len(names)
+        invariant { i <= len(names) }
+        decreases { len(names) - i }
+    {
+        if equal(names[i], wanted) { found = true; }
+        i = i + 1;
+    }
+    found
+}
+
+// The path up to and including its last /
+fn folder_of(path: [u64]) -> (out: [u64])
     effects { alloc }
 {
-    check_source(input)
+    let mut end = 0;
+    let mut i = 0;
+    while i < len(path)
+        invariant { i <= len(path) && end <= i }
+        decreases { len(path) - i }
+    {
+        if path[i] == 47 { end = i + 1; }
+        i = i + 1;
+    }
+    text(path, Span { from: 0, to: end })
+}
+
+// The files that a source imports, as written.
+fn imports_of(s: [u64]) -> (out: [[u64]])
+    effects { alloc }
+{
+    let t = lex(s);
+    let mut found: [[u64]] = [];
+    let mut i = 0;
+    while i < len(t)
+        invariant { i <= len(t) }
+        decreases { len(t) - i }
+    {
+        if is_import(s, t, i) {
+            let quoted = t[i + 1];
+            if quoted.from < quoted.to {    // drop the quotes
+                let inside = Span { from: quoted.from + 1, to: quoted.to - 1 };
+                let path = text(s, inside);
+                found = push(found, path);
+            }
+        }
+        i = i + 1;
+    }
+    found
+}
+
+fn load(root: [u64]) -> (out: Loaded)
+    effects { alloc, fs }
+{
+    let mut names: [[u64]] = [root];
+    let mut starts_: [u64] = [];
+    let mut source: [u64] = [];
+    let mut ok = true;
+    let mut i = 0;
+    while ok && i < len(names) && i < 1000
+        invariant { i <= len(names) }
+        decreases { 1000 - i + (if ok { 1 } else { 0 }) }
+    {
+        let name = names[i];
+        let found = read_file(name);
+        if len(found) == 1 {
+            let contents = found[0];
+            starts_ = push(starts_, len(source));
+            source = join(source, contents);
+            source = push(source, 10);
+            let wanted = imports_of(contents);
+            let folder = folder_of(name);
+            let mut j = 0;
+            while j < len(wanted)
+                invariant { j <= len(wanted) && i < len(names) }
+                decreases { len(wanted) - j }
+            {
+                let target = join(folder, wanted[j]);
+                if !listed(names, target) { names = push(names, target); }
+                j = j + 1;
+            }
+            i = i + 1;
+        } else {
+            ok = false;
+        }
+    }
+    // On failure, the file that could not be read is names[len(starts)].
+    Loaded { ok: ok, source: source, names: names, starts: starts_ }
+}
+
+// ---- saying what is wrong
+
+// "file: line N: " for a place in the joined source.
+fn place(program: Loaded, at: u64) -> (out: [u64])
+    effects { alloc }
+{
+    let mut file = 0;
+    let mut i = 0;
+    while i < len(program.starts)
+        invariant { i <= len(program.starts) }
+        decreases { len(program.starts) - i }
+    {
+        if program.starts[i] <= at { file = i; }
+        i = i + 1;
+    }
+    let mut begin = 0;
+    let mut name: [u64] = [];
+    if file < len(program.starts) && file < len(program.names) {
+        begin = program.starts[file];
+        name = program.names[file];
+    }
+    let mut j = begin;
+    let mut line = 1;
+    while j < at && j < len(program.source)
+        invariant { begin <= j && line <= j - begin + 1 && j <= len(program.source) || j == begin && line == 1 }
+        decreases { len(program.source) - j }
+    {
+        if program.source[j] == 10 && line < len(program.source) { line = line + 1; }
+        j = j + 1;
+    }
+    let mut out = join(name, ": line ");
+    out = join(out, digits(line));
+    join(out, ": ")
+}
+
+fn describe(p: Problem) -> (out: [u64])
+    effects { alloc }
+{
+    match p.rule {
+        Rule::UnknownFunction => join("unknown function ", p.name),
+        Rule::ArgumentCount => {
+            let start = join(p.name, " takes ");
+            join(join(start, digits(p.count)), " arguments")
+        }
+        Rule::MissingEffect => {
+            let start = join(join(p.within, " calls "), p.name);
+            join(join(start, " but does not declare: "), p.effect)
+        }
+        Rule::ImpureContract => {
+            let start = join("contracts must be pure, but ", p.name);
+            join(start, " has effects")
+        }
+        Rule::ListInContract => "contracts cannot build lists at run time",
+        Rule::NeedsAlloc =>
+            join(p.within, " builds a list at run time, so it needs the alloc effect"),
+        Rule::UnknownEffect => join("unknown effect: ", p.name),
+        Rule::Endless =>
+            join(p.within, " is recursive, so it needs decreases or the diverge effect"),
+    }
+}
+
+// Prints each problem. The result is the exit status.
+fn report(program: Loaded, path: [u64], summary: Summary) -> (status: u64)
+    effects { alloc, io }
+{
+    let mut i = 0;
+    let mut heard = true;
+    while i < len(summary.problems)
+        invariant { i <= len(summary.problems) }
+        decreases { len(summary.problems) - i }
+    {
+        let p = summary.problems[i];
+        let line = join(place(program, p.at), describe(p));
+        heard = print(line) && heard;
+        i = i + 1;
+    }
+    if len(summary.problems) == 0 {
+        let start = join(path, ": every function does only what it declares (");
+        let line = join(join(start, digits(summary.functions)), " functions)");
+        heard = print(line);
+    }
+    if !heard { 2 } else if len(summary.problems) == 0 { 0 } else { 1 }
+}
+
+fn main(path: [u64]) -> (status: u64)
+    effects { alloc, fs, io }
+{
+    let program = load(path);
+    if !program.ok {
+        let missing = if len(program.starts) < len(program.names) {
+            program.names[len(program.starts)]
+        } else {
+            path
+        };
+        let told = print(join("cannot read ", missing));
+        2
+    } else {
+        match check_source(program.source) {
+            Verdict::Checked(summary) => report(program, path, summary),
+            Verdict::Unreadable(at) => {
+                let told = print(join(place(program, at), "cannot parse this"));
+                2
+            }
+        }
+    }
 }

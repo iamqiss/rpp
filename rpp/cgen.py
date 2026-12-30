@@ -8,7 +8,7 @@ import os
 import re
 import shutil
 
-from .syntax import RppError
+from .syntax import BUILTINS, RppError
 
 U64 = 2**64 - 1
 LIMIT = 2**126    # contract numbers must stay inside C's signed 128 bits
@@ -87,6 +87,56 @@ static inline rt_num rt_floormod(rt_num a, rt_num b, int line) {
 static inline uint64_t rt_index(rt_slice s, rt_num i, int line) {
     if (i < 0 || i >= (rt_num)s.len) rt_fail(line, "index out of bounds");
     return (uint64_t)i;
+}
+/* A list of bytes as a C string, or 0 if it cannot be a file name. */
+static inline char *rt_path(rt_slice path) {
+    char *name = rt_alloc(path.len + 1);
+    for (uint64_t i = 0; i < path.len; i++) {
+        uint64_t byte = ((const uint64_t *)path.data)[i];
+        if (byte == 0 || byte > 255) return 0;
+        name[i] = (char)byte;
+    }
+    name[path.len] = 0;
+    return name;
+}
+/* [] if the file cannot be read, else [its bytes]. */
+static inline rt_slice rt_read_file(rt_slice path) {
+    rt_slice none = {0, 0, 0};
+    char *name = rt_path(path);
+    FILE *file = name ? fopen(name, "rb") : 0;
+    if (!file) return none;
+    size_t len = 0, cap = 4096;
+    uint64_t *data = rt_alloc(cap * sizeof *data);
+    for (int c; (c = getc(file)) != EOF;) {
+        if (len == cap) {
+            uint64_t *bigger = rt_alloc(2 * cap * sizeof *data);
+            memcpy(bigger, data, cap * sizeof *data);
+            data = bigger;
+            cap *= 2;
+        }
+        data[len++] = (uint64_t)c;
+    }
+    int failed = ferror(file);
+    fclose(file);
+    if (failed) return none;
+    rt_slice *found = rt_alloc(sizeof *found);
+    *found = (rt_slice){data, len, 0};
+    return (rt_slice){found, 1, 0};
+}
+static inline bool rt_write_file(rt_slice path, rt_slice data) {
+    char *name = rt_path(path);
+    FILE *file = name ? fopen(name, "wb") : 0;
+    if (!file) return false;
+    for (uint64_t i = 0; i < data.len; i++)
+        putc((int)(((const uint64_t *)data.data)[i] & 255), file);
+    bool good = !ferror(file);
+    return fclose(file) == 0 && good;
+}
+static inline bool rt_print(rt_slice line) {
+    for (uint64_t i = 0; i < line.len; i++)
+        putchar((int)(((const uint64_t *)line.data)[i] & 255));
+    putchar('\n');
+    return fflush(stdout) == 0;
 }
 static inline rt_slice rt_pop(rt_slice s, int line) {
     if (!s.len) rt_fail(line, "pop from an empty list");
@@ -311,6 +361,10 @@ class Writer:
         if name == "len":
             code = f"{values[0].code}.len"
             return Value(f"((rt_num){code})" if spec else code, "u64")
+        if name in BUILTINS:
+            passed = ", ".join(v.code for v in values)
+            helper = "rt_print" if name == "print" else f"rt_{name}"
+            return self.hold(f"{helper}({passed})", BUILTINS[name][1], False)
         if name == "pop":
             return self.hold(f"rt_pop({values[0].code}, {line})", values[0].kind,
                              False)
@@ -408,6 +462,7 @@ class Writer:
             value = self.expr(expr, env, spec)
             env[name] = (value.kind, value.bound)
             self.emit(f"{ctype(value.kind, spec)} v_{name} = {value.code};")
+            self.emit(f"(void)v_{name};")    # it may go unused
         elif kind == "assign":
             _, _, name, expr = node
             if name in self.private and expr[2] == "push":
@@ -553,6 +608,10 @@ def c_main(entry, free_all, program):
     else:
         lines += ["(void)argc; (void)argv;",
                   f"{ctype(result, False)} r = rpp_main();"]
+    if "io" in entry.effects and result in ("u64", "bool"):
+        # A main that prints for itself returns the exit status.
+        status = "r > 255 ? 255 : (int)r" if result == "u64" else "r ? 0 : 1"
+        return lines + [f"{free_all}();", f"return {status};", "}", "#endif"]
     lines += c_show("r", result, program)
     return lines + ["putchar('\\n');", f"{free_all}();", "return 0;", "}", "#endif"]
 

@@ -24,6 +24,15 @@ LEVELS = [["||"], ["&&"], ["==", "!=", "<", "<=", ">", ">="],
           ["+", "-"], ["*", "/", "%"]]
 
 
+# Functions the language provides: parameter types, result, effects.
+BUILTINS = {
+    "read_file": (["[u64]"], "[[u64]]", {"alloc", "fs"}),
+    "write_file": (["[u64]", "[u64]"], "bool", {"fs"}),
+    "print": (["[u64]"], "bool", {"io"}),
+}
+RESERVED = ("len", "push", "pop", *BUILTINS)
+
+
 class Program(dict):
     """Functions by name. Also carries the declared types."""
 
@@ -160,7 +169,7 @@ class Parser:
 
     def new_type(self):
         _, name, line = self.take(kind="name")
-        if name in self.declared.types or name in ("u64", "bool", "len", "push", "pop", "_"):
+        if name in self.declared.types or name in ("u64", "bool", "_", *RESERVED):
             raise RppError(line, f"{name} cannot be declared as a type")
         self.take("{")
         return name, line

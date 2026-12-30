@@ -269,8 +269,7 @@ class EffectCheckerTests(unittest.TestCase):
                              messages_from_python(source), source)
 
     @unittest.skipUnless(find_compiler(), "no C compiler")
-    def test_compiled_checks_itself(self):
-        source = read("examples/selfparser.rpp") + read("examples/effects.rpp")
+    def test_compiled_checker_reads_files(self):
         with tempfile.TemporaryDirectory() as folder:
             program = os.path.join(folder, "effects")
             for suffix, text in zip((".h", ".c"), generate(self.checker, "effects")):
@@ -278,9 +277,13 @@ class EffectCheckerTests(unittest.TestCase):
                     out.write(text)
             subprocess.run([find_compiler(), "-std=c11", "-o", program,
                             program + ".c"], check=True)
-            done = subprocess.run([program, source], capture_output=True,
-                                  text=True, check=True)
-        self.assertIn("problems: [] })", done.stdout)
+            for path, status, words in [
+                    ("examples/effects.rpp", 0, "only what it declares"),
+                    ("examples/sneaky.rpp", 1, "line 7: add calls upload"),
+                    ("examples/no_such.rpp", 2, "cannot read")]:
+                done = subprocess.run([program, path], capture_output=True, text=True)
+                self.assertEqual(done.returncode, status, path)
+                self.assertIn(words, done.stdout)
 
 
 if __name__ == "__main__":

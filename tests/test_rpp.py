@@ -1,3 +1,5 @@
+import contextlib
+import io
 import os
 import random
 import subprocess
@@ -443,6 +445,44 @@ class RppTests(unittest.TestCase):
             self.assertEqual(call(functions, "main", []), 42)
             with self.assertRaises(RppError):
                 parse('import "loop.rpp";', folder)
+
+    FILES = ('fn main(path: [u64]) -> (status: u64) effects { alloc, fs, io } {'
+             ' let wrote = write_file(path, "hi");'
+             ' let found = read_file(path);'
+             ' let shown = len(found) == 1 && print(found[0]);'
+             ' if wrote && shown { 0 } else { 7 } }')
+
+    def test_files_and_output(self):
+        functions, errors = load(self.FILES)
+        self.assertEqual(errors, [])
+        self.assertEqual(panic_errors(functions, verify(functions)), [])
+        with tempfile.TemporaryDirectory() as folder:
+            for name, status, shown in [("note", 0, "hi\n"), ("no/note", 7, "")]:
+                path = os.path.join(folder, name).encode()
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    result = call(functions, "main", [tuple(path)])
+                self.assertEqual((result, output.getvalue()), (status, shown))
+
+    @unittest.skipUnless(find_compiler(), "no C compiler")
+    def test_compiled_files_and_output(self):
+        functions = parse(self.FILES)
+        self.assertEqual(check(functions), [])
+        with tempfile.TemporaryDirectory() as folder:
+            program = os.path.join(folder, "files")
+            for suffix, text in zip((".h", ".c"), generate(functions, "files")):
+                with open(program + suffix, "w", encoding="utf-8") as out:
+                    out.write(text)
+            subprocess.run([find_compiler(), "-std=c11", "-o", program,
+                            program + ".c"], check=True)
+            for name, status, shown in [("note", 0, "hi\n"), ("no/note", 7, "")]:
+                done = subprocess.run([program, os.path.join(folder, name)],
+                                      capture_output=True, text=True)
+                self.assertEqual((done.returncode, done.stdout), (status, shown))
+
+    def test_output_needs_an_effect(self):
+        _, errors = load('fn f() -> (r: bool) effects {} { print("x") }')
+        self.assertIn("does not declare: io", errors[0])
 
     def test_proven_programs_never_fail(self):
         """Random programs: whatever is fully proven must run cleanly."""

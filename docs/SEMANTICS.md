@@ -80,10 +80,12 @@
 - A proof may use the `ensures` of a called function, because that was either
   proven or is tested before the call returns.
 - The `ensures` of an `extern` function is assumed, never verified.
-- The prover handles linear arithmetic. Apart from the case below, it does
+- The prover handles linear arithmetic. Apart from the cases below, it does
   not reason about products of two unknowns, `/` or `%`. It never marks a
   contract as proven if it calls a function or divides by anything but a
   nonzero number.
+- Dividing by a positive number is understood: the quotient and remainder are
+  bounded.
 - `a * b` with two unknowns is proven to fit only when both are below
   4294967296, or after `b == 0 || a <= 18446744073709551615 / b`.
 
@@ -97,22 +99,19 @@
 - This does not cover running out of stack or memory: deep recursion can
   still crash. It also relies on every `extern` declaration being true.
 
-## Program input
-`run FILE INPUT` passes the bytes of `INPUT` to `main(x: [u64])`. No caller
-proves anything about `main`, so its `requires` is a check like any other.
+## Files and output
+- `read_file(path)` gives `[]` if the file cannot be read, else a list holding
+  its bytes. It needs `alloc` and `fs`.
+- `write_file(path, bytes)` needs `fs`. `print(bytes)` writes a line and needs
+  `io`. Both return false if they fail.
+- Contracts cannot do input or output.
 
-## Compiling to C
-- `build` writes C11 to `build/`. It needs a 64-bit target.
-- Compiled programs keep every check, including proven ones.
-- A contract whose numbers could pass 2^126, such as `a * a`, is refused.
-- C callers prove nothing, so each function tests its own `requires`. A C
-  caller must still pass slices whose pointer and length are true.
-- A failed check prints a message and exits the whole program, even when C
-  code made the call.
-- Lists that R++ creates live until you call `NAME_free_all()`. Constant ones
-  are never allocated.
-- A C caller makes a list as `(rt_slice){pointer, length, 0}`.
-- The values returned by `extern` functions are tested against `ensures`.
+## Program input and exit
+- `run FILE INPUT` and compiled programs pass the bytes of `INPUT` to
+  `main(x: [u64])`. No caller proves anything about `main`, so its `requires`
+  is a check like any other.
+- A `main` that declares `io` and returns a `u64` or `bool` prints nothing by
+  itself: the result is the exit status.
 
 ## Trusted
 The parser, checker, prover, C backend, C compiler and Python itself. The prover has tests, but no

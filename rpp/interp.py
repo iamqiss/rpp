@@ -6,7 +6,7 @@ import operator
 import sys
 from dataclasses import dataclass
 
-from .syntax import RppError
+from .syntax import BUILTINS, RppError
 
 # Each R++ call takes several Python frames.
 sys.setrecursionlimit(max(sys.getrecursionlimit(), 10000))
@@ -28,6 +28,40 @@ class Variant:
     enum: str
     name: str
     payload: object = None
+
+
+def read_file(path):
+    """() if the file cannot be read, else (its bytes,)."""
+    try:
+        with open(bytes(path), "rb") as handle:
+            return (tuple(handle.read()),)
+    except (OSError, ValueError):
+        return ()
+
+
+def write_file(path, data):
+    try:
+        with open(bytes(path), "wb") as handle:
+            handle.write(bytes(byte % 256 for byte in data))
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def print_line(data):
+    line = bytes(byte % 256 for byte in data) + b"\n"
+    raw = getattr(sys.stdout, "buffer", None)
+    if raw is None:
+        sys.stdout.write(line.decode("utf-8", "replace"))
+    else:
+        sys.stdout.flush()
+        raw.write(line)
+        raw.flush()
+    return True
+
+
+NATIVE = {"read_file": read_file, "write_file": write_file, "print": print_line}
+assert NATIVE.keys() == BUILTINS.keys()
 
 
 def show(value):
@@ -156,6 +190,9 @@ def evaluate(functions, node, env, spec=False):
         if not 0 <= at < len(items):
             raise RppError(line, f"index {at} out of bounds, length {len(items)}")
         return items[at]
+    if kind == "call" and node[2] in NATIVE:
+        args = [evaluate(functions, a, env, spec) for a in node[3]]
+        return NATIVE[node[2]](*args)
     if kind == "call" and node[2] == "pop":
         items = evaluate(functions, node[3][0], env, spec)
         if not items:

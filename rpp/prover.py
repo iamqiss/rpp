@@ -9,7 +9,7 @@ or ("bool", symbol, wanted_value). A slice is a Slice, a struct a Record and an 
 """
 from math import gcd
 
-from .syntax import cycles
+from .syntax import BUILTINS, cycles
 
 MAX = 2**64 - 1
 RECURSION = "recursive call"    # never falls back to a run-time check
@@ -635,6 +635,13 @@ class Prover:
             self.count += 1
             elem = kind_of(items[0]) if items else node[3].get("elem", "u64")
             return Slice(f"s{self.count}", elem, num(len(items)), items)
+        if kind == "call" and node[2] in BUILTINS:
+            for arg in node[3]:
+                self.value(arg, env, path, spec)
+            out = self.symbol(BUILTINS[node[2]][1])
+            if node[2] == "read_file":    # nothing, or the one file
+                self.facts.append(le(out.length, num(1)))
+            return out
         if kind == "call" and node[2] == "pop":
             items = self.value(node[3][0], env, path, spec)
             filled = lt(num(0), items.length)
@@ -712,6 +719,12 @@ class Prover:
             out = add({}, b, a.get("", 0))
         elif op == "*" and set(b) <= {""}:
             out = add({}, a, b.get("", 0))
+        elif op in ("/", "%") and set(b) <= {""} and b.get("", 0) > 0:
+            c = b[""]
+            quotient = self.unknown("/", frozenset(a.items()), frozenset(b.items()))
+            times = add({}, quotient, c)
+            self.facts += [le(times, a), le(a, add(times, num(c - 1)))]
+            out = quotient if op == "/" else add(a, times, -1)
         else:
             out = self.unknown(op, frozenset(a.items()), frozenset(b.items()))
         if not spec:
