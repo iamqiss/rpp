@@ -286,5 +286,59 @@ class EffectCheckerTests(unittest.TestCase):
                 self.assertIn(words, done.stdout)
 
 
+class CheckerTests(unittest.TestCase):
+    """The checker written in R++: types and effects together."""
+
+    @classmethod
+    def setUpClass(cls):
+        path = "examples/check.rpp"
+        cls.checker = parse(read(path), "examples")
+        assert check(cls.checker) == []
+        cls.folder = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.folder.cleanup)
+        cls.program = os.path.join(cls.folder.name, "check")
+        if find_compiler():
+            for suffix, text in zip((".h", ".c"), generate(cls.checker, "check")):
+                with open(cls.program + suffix, "w", encoding="utf-8") as out:
+                    out.write(text)
+            subprocess.run([find_compiler(), "-std=c11", "-o", cls.program,
+                            cls.program + ".c"], check=True)
+
+    def run_on(self, path):
+        done = subprocess.run([self.program, path], capture_output=True, text=True)
+        return done.returncode, done.stdout
+
+    def test_it_is_panic_free_and_always_ends(self):
+        self.assertEqual(panic_errors(self.checker, verify(self.checker)), [])
+
+    @unittest.skipUnless(find_compiler(), "no C compiler")
+    def test_every_example_but_sneaky_is_clean(self):
+        for path in glob.glob("examples/*.rpp"):
+            status, output = self.run_on(path)
+            self.assertEqual(status, int("sneaky" in path), path + output)
+
+    @unittest.skipUnless(find_compiler(), "no C compiler")
+    def test_finds_the_mistakes_python_finds(self):
+        head = ("struct P { x: u64 }\nenum E { A, B(u64) }\n")
+        path = os.path.join(self.folder.name, "case.rpp")
+        for body in [
+                "a", "true", "nope", "a + true", "!a", "a < a", "P { x: 1 }.x",
+                "P { }.x", "P { x: true }.x", "a.x", "a[0]", "[1, true][0]",
+                "len(pop([]))", "len(push([1], true))", "let x = []; 1",
+                "let x: u64 = true; x", "let x = 1; x = 2; x",
+                "let mut x = 1; x = true; x", "let a = 1; a",
+                "if a { 1 } else { 2 }", "if true { 1 }",
+                "match E::A { E::A => 1 }", "match E::A { E::A => 1, _ => true }",
+                "match E::B(a) { E::A => 1, E::B(n) => n }",
+                "match E::B(a) { E::A => 1, E::B => 2 }",
+                "while a { } 1", "while true { 1 } 2"]:
+            source = head + ("fn f(a: u64) -> (r: u64) "
+                             "effects { alloc, diverge } { %s }\n" % body)
+            with open(path, "w", encoding="utf-8") as out:
+                out.write(source)
+            status, output = self.run_on(path)
+            self.assertEqual(status, int(bool(check(parse(source)))), body + output)
+
+
 if __name__ == "__main__":
     unittest.main()

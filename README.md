@@ -50,6 +50,11 @@ built, it reads files and reports problems without Python:
     build/effects examples/effects.rpp
     build/effects examples/sneaky.rpp
 
+`check.rpp` adds types, so one program does both, and can check itself:
+
+    python -m rpp build examples/check.rpp
+    build/check examples/check.rpp
+
 The lexer can lex itself:
 
     python -m rpp build examples/lexer.rpp

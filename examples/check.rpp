@@ -1,0 +1,1207 @@
+// The R++ checker, written in R++: types here, effects from effects.rpp.
+//   build/check examples/check.rpp
+// The tree lists children before parents, so one pass in order can type it.
+import "effects.rpp";
+
+// base: 0 u64, 1 bool, 2 and up declared types, and three special cases.
+//   1000000 no value    1000001 item of an empty list    1000002 already wrong
+struct Type { base: u64, depth: u64 }    // depth counts the [ ] around it
+
+struct Member { name: [u64], kind: Type, typed: bool }
+struct TypeDecl { name: [u64], variants: bool, members: [Member] }
+struct Sig { name: [u64], params: [Type], result: Type }
+struct Local { name: [u64], kind: Type, at: u64, mutable: bool, result: bool }
+struct Issue { at: u64, message: [u64] }
+
+// What stays the same while one program is checked.
+struct Ctx {
+    s: [u64],
+    nodes: [Node],
+    first: [u64],      // where each subtree starts
+    parents: [u64],    // len(nodes) for a root
+    decls: [TypeDecl],
+    sigs: [Sig],
+}
+
+// The type found for a node, with all the issues so far.
+struct Got { kind: Type, issues: [Issue] }
+
+// ---- types
+
+fn plain(base: u64) -> (out: Type)
+    effects {}
+{
+    Type { base: base, depth: 0 }
+}
+
+fn u64_type() -> (out: Type) effects {} { plain(0) }
+fn bool_type() -> (out: Type) effects {} { plain(1) }
+fn no_type() -> (out: Type) effects {} { plain(1000000) }
+fn bad_type() -> (out: Type) effects {} { plain(1000002) }
+
+fn same_type(a: Type, b: Type) -> (yes: bool)
+    effects {}
+{
+    a.base == b.base && a.depth == b.depth
+}
+
+// May a value of type `got` go where `wanted` is expected?
+fn fits(got: Type, wanted: Type) -> (yes: bool)
+    effects {}
+{
+    same_type(got, wanted) || got.base == 1000002 || wanted.base == 1000002
+        || got.base == 1000001 && wanted.depth >= got.depth
+}
+
+fn list_of(item: Type) -> (out: Type)
+    effects {}
+{
+    if item.depth < 1000 {
+        Type { base: item.base, depth: item.depth + 1 }
+    } else {
+        bad_type()
+    }
+}
+
+fn item_of(list_: Type) -> (out: Type)
+    effects {}
+{
+    if list_.depth > 0 {
+        Type { base: list_.base, depth: list_.depth - 1 }
+    } else {
+        bad_type()
+    }
+}
+
+fn type_name(c: Ctx, t: Type) -> (out: [u64])
+    effects { alloc }
+{
+    let mut name: [u64] = "?";
+    if t.base == 0 {
+        name = "u64";
+    } else if t.base == 1 {
+        name = "bool";
+    } else if t.base == 1000000 {
+        name = "no value";
+    } else if t.base >= 2 && t.base - 2 < len(c.decls) {
+        name = c.decls[t.base - 2].name;
+    }
+    let mut i = 0;
+    while i < t.depth && i < 8
+        invariant { i <= 8 }
+        decreases { 8 - i }
+    {
+        name = join(join("[", name), "]");
+        i = i + 1;
+    }
+    name
+}
+
+// ---- reporting
+
+fn note(found: [Issue], at: u64, message: [u64]) -> (out: [Issue])
+    effects { alloc }
+{
+    push(found, Issue { at: at, message: message })
+}
+
+fn expect_type(c: Ctx, at: u64, got: Type, wanted: Type, found: [Issue]) -> (out: [Issue])
+    effects { alloc }
+{
+    let mut out = found;
+    if !fits(got, wanted) {
+        let start = join("expected ", type_name(c, wanted));
+        let whole = join(join(start, ", found "), type_name(c, got));
+        out = note(out, at, whole);
+    }
+    out
+}
+
+// ---- the tree
+
+// Where a node is in the source.
+fn where_is(c: Ctx, i: u64) -> (out: u64)
+    effects {}
+{
+    if i < len(c.nodes) { c.nodes[i].from } else { 0 }
+}
+
+fn node_text(c: Ctx, i: u64) -> (out: [u64])
+    effects { alloc }
+{
+    let mut found: [u64] = [];
+    if i < len(c.nodes) { found = text(c.s, span_of(c.nodes[i])); }
+    found
+}
+
+fn kind_at(c: Ctx, i: u64) -> (out: Kind)
+    effects {}
+{
+    if i < len(c.nodes) { c.nodes[i].kind } else { Kind::Name }
+}
+
+// The direct children of a node, in the order they were written.
+fn kids(c: Ctx, parent: u64) -> (out: [u64])
+    effects { alloc }
+{
+    let backwards = children(c.nodes, c.first, parent);
+    let mut found: [u64] = [];
+    let mut i = len(backwards);
+    while i > 0
+        invariant { i <= len(backwards) }
+        decreases { i }
+    {
+        i = i - 1;
+        found = push(found, backwards[i]);
+    }
+    found
+}
+
+// The n-th child, or len(nodes) if there is none.
+fn kid(c: Ctx, parent: u64, n: u64) -> (out: u64)
+    effects { alloc }
+{
+    let all = kids(c, parent);
+    if n < len(all) { all[n] } else { len(c.nodes) }
+}
+
+fn parents_of(nodes: [Node]) -> (out: [u64])
+    effects { alloc }
+{
+    // Read backwards, a parent comes before its children.
+    let mut backwards: [u64] = [];
+    let mut owners: [u64] = [];
+    let mut left: [u64] = [];    // children each owner still waits for
+    let mut i = len(nodes);
+    while i > 0
+        invariant { i <= len(nodes) }
+        decreases { i }
+    {
+        i = i - 1;
+        if len(owners) > 0 && len(left) > 0 {
+            backwards = push(backwards, owners[len(owners) - 1]);
+            let waiting = left[len(left) - 1];
+            left = pop(left);
+            if waiting > 1 {
+                left = push(left, waiting - 1);
+            } else {
+                owners = pop(owners);
+            }
+        } else {
+            backwards = push(backwards, len(nodes));
+        }
+        if nodes[i].count > 0 {
+            owners = push(owners, i);
+            left = push(left, nodes[i].count);
+        }
+    }
+    let mut found: [u64] = [];
+    let mut j = len(backwards);
+    while j > 0
+        invariant { j <= len(backwards) }
+        decreases { j }
+    {
+        j = j - 1;
+        found = push(found, backwards[j]);
+    }
+    found
+}
+
+fn parent_of(c: Ctx, i: u64) -> (out: u64)
+    effects {}
+{
+    if i < len(c.parents) { c.parents[i] } else { len(c.nodes) }
+}
+
+fn under_ensures(c: Ctx, i: u64) -> (yes: bool)
+    effects {}
+{
+    let mut p = parent_of(c, i);
+    let mut found = false;
+    let mut steps = len(c.nodes);
+    while p < len(c.nodes) && steps > 0
+        decreases { steps }
+    {
+        match kind_at(c, p) {
+            Kind::Ensures => { found = true; }
+            _ => {}
+        }
+        p = parent_of(c, p);
+        steps = steps - 1;
+    }
+    found
+}
+
+// Is there an if or match with a value between node i and the declaration?
+fn inside_value(c: Ctx, i: u64, declared: u64) -> (yes: bool)
+    effects {}
+{
+    let mut p = parent_of(c, i);
+    let mut found = false;
+    let mut steps = len(c.nodes);
+    while p < len(c.nodes) && p < len(c.first) && steps > 0
+        decreases { steps }
+    {
+        if c.first[p] > declared {
+            match kind_at(c, p) {
+                Kind::If => { found = true; }
+                Kind::Match => { found = true; }
+                _ => {}
+            }
+        }
+        p = parent_of(c, p);
+        steps = steps - 1;
+    }
+    found
+}
+
+// ---- declarations
+
+// The index of the declared type called `name`, or len(decls).
+fn find_type(decls: [TypeDecl], name: [u64]) -> (out: u64)
+    ensures { out <= len(decls) }
+    effects {}
+{
+    let mut i = 0;
+    let mut found = len(decls);
+    while i < len(decls)
+        invariant { i <= len(decls) && found <= len(decls) }
+        decreases { len(decls) - i }
+    {
+        if equal(decls[i].name, name) { found = i; }
+        i = i + 1;
+    }
+    found
+}
+
+// The type written in a Type node, such as [[Point]].
+fn read_type(s: [u64], at: Node, decls: [TypeDecl]) -> (out: Type)
+    effects { alloc }
+{
+    let mut depth = 0;
+    let mut name: [u64] = [];
+    let mut i = at.from;
+    while i < at.to && i < len(s)
+        invariant { depth <= i }
+        decreases { len(s) - i }
+    {
+        if s[i] == 91 {
+            depth = depth + 1;
+        } else if is_letter(s[i]) || is_digit(s[i]) {
+            name = push(name, s[i]);
+        }
+        i = i + 1;
+    }
+    let k = find_type(decls, name);
+    let base = if equal(name, "u64") {
+        0
+    } else if equal(name, "bool") {
+        1
+    } else if k < len(decls) && k < 1000 {
+        k + 2
+    } else {
+        1000002
+    };
+    Type { base: base, depth: depth }
+}
+
+// Names first, so that members and signatures can refer to any type.
+fn type_names(s: [u64], nodes: [Node]) -> (out: [TypeDecl])
+    effects { alloc }
+{
+    let mut found: [TypeDecl] = [];
+    let mut i = 0;
+    while i < len(nodes)
+        invariant { i <= len(nodes) }
+        decreases { len(nodes) - i }
+    {
+        let at = nodes[i];
+        match at.kind {
+            Kind::StructDecl => {
+                let name = text(s, span_of(at));
+                found = push(found, TypeDecl { name: name, variants: false, members: [] });
+            }
+            Kind::EnumDecl => {
+                let name = text(s, span_of(at));
+                found = push(found, TypeDecl { name: name, variants: true, members: [] });
+            }
+            _ => {}
+        }
+        i = i + 1;
+    }
+    found
+}
+
+fn is_type_decl(kind: Kind) -> (yes: bool)
+    effects {}
+{
+    match kind { Kind::StructDecl => true, Kind::EnumDecl => true, _ => false }
+}
+
+fn members_of(c: Ctx, decl: u64) -> (out: [Member])
+    effects { alloc }
+{
+    let parts = kids(c, decl);
+    let mut found: [Member] = [];
+    let mut i = 0;
+    while i < len(parts)
+        invariant { i <= len(parts) }
+        decreases { len(parts) - i }
+    {
+        let part = parts[i];
+        if part < len(c.nodes) {
+            let at = c.nodes[part];
+            let type_node_ = kid(c, part, 0);
+            let typed = at.count > 0 && type_node_ < len(c.nodes);
+            let mut kind = no_type();
+            if typed && type_node_ < len(c.nodes) {
+                kind = read_type(c.s, c.nodes[type_node_], c.decls);
+            }
+            let name = text(c.s, span_of(at));
+            found = push(found, Member { name: name, kind: kind, typed: typed });
+        }
+        i = i + 1;
+    }
+    found
+}
+
+fn type_table(c: Ctx) -> (out: [TypeDecl])
+    effects { alloc }
+{
+    let mut found: [TypeDecl] = [];
+    let mut i = 0;
+    let mut k = 0;    // which declaration comes next
+    while i < len(c.nodes)
+        invariant { i <= len(c.nodes) && k <= i }
+        decreases { len(c.nodes) - i }
+    {
+        if is_type_decl(c.nodes[i].kind) && k < len(c.decls) {
+            let old = c.decls[k];
+            let members_ = members_of(c, i);
+            found = push(found, TypeDecl { name: old.name, variants: old.variants, members: members_ });
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    found
+}
+
+fn signature(c: Ctx, at: u64) -> (out: Sig)
+    requires { at < len(c.nodes) }
+    effects { alloc }
+{
+    let parts = kids(c, at);
+    let mut params: [Type] = [];
+    let mut result = no_type();
+    let mut i = 0;
+    while i < len(parts)
+        invariant { i <= len(parts) }
+        decreases { len(parts) - i }
+    {
+        let part = parts[i];
+        let type_node_ = kid(c, part, 0);
+        if part < len(c.nodes) && type_node_ < len(c.nodes) {
+            match c.nodes[part].kind {
+                Kind::Param => {
+                    params = push(params, read_type(c.s, c.nodes[type_node_], c.decls));
+                }
+                Kind::Result => {
+                    result = read_type(c.s, c.nodes[type_node_], c.decls);
+                }
+                _ => {}
+            }
+        }
+        i = i + 1;
+    }
+    let name = text(c.s, span_of(c.nodes[at]));
+    Sig { name: name, params: params, result: result }
+}
+
+fn signatures(c: Ctx) -> (out: [Sig])
+    effects { alloc }
+{
+    let mut found: [Sig] = [];
+    let mut i = 0;
+    while i < len(c.nodes)
+        invariant { i <= len(c.nodes) }
+        decreases { len(c.nodes) - i }
+    {
+        if is_function(c.nodes[i].kind) { found = push(found, signature(c, i)); }
+        i = i + 1;
+    }
+    found
+}
+
+fn find_sig(sigs: [Sig], name: [u64]) -> (out: u64)
+    ensures { out <= len(sigs) }
+    effects {}
+{
+    let mut i = 0;
+    let mut found = len(sigs);
+    while i < len(sigs)
+        invariant { i <= len(sigs) && found <= len(sigs) }
+        decreases { len(sigs) - i }
+    {
+        if found == len(sigs) && equal(sigs[i].name, name) { found = i; }
+        i = i + 1;
+    }
+    found
+}
+
+fn find_member(all: [Member], name: [u64]) -> (out: u64)
+    ensures { out <= len(all) }
+    effects {}
+{
+    let mut i = 0;
+    let mut found = len(all);
+    while i < len(all)
+        invariant { i <= len(all) && found <= len(all) }
+        decreases { len(all) - i }
+    {
+        if equal(all[i].name, name) { found = i; }
+        i = i + 1;
+    }
+    found
+}
+
+// The innermost local called `name`, or len(locals).
+fn find_local(locals: [Local], name: [u64], results: bool) -> (out: u64)
+    ensures { out <= len(locals) }
+    effects {}
+{
+    let mut i = 0;
+    let mut found = len(locals);
+    while i < len(locals)
+        invariant { i <= len(locals) && found <= len(locals) }
+        decreases { len(locals) - i }
+    {
+        if (results || !locals[i].result) && equal(locals[i].name, name) { found = i; }
+        i = i + 1;
+    }
+    found
+}
+
+// The type of node i, which has already been typed.
+fn of(types: [Type], i: u64) -> (out: Type)
+    effects {}
+{
+    if i < len(types) { types[i] } else { bad_type() }
+}
+
+// ---- the rules, one kind of node at a time
+
+fn type_binary(c: Ctx, i: u64, types: [Type], found: [Issue]) -> (out: Got)
+    effects { alloc }
+{
+    let op = node_text(c, i);
+    let left = kid(c, i, 0);
+    let right = kid(c, i, 1);
+    let a = of(types, left);
+    let b = of(types, right);
+    let at_left = where_is(c, left);
+    let at_right = where_is(c, right);
+    let mut issues = found;
+    let mut kind = bool_type();
+    if equal(op, "&&") || equal(op, "||") {
+        issues = expect_type(c, at_left, a, bool_type(), issues);
+        issues = expect_type(c, at_right, b, bool_type(), issues);
+    } else if equal(op, "==") || equal(op, "!=") {
+        if a.depth > 0 || a.base >= 2 && a.base < 1000000 {
+            issues = note(issues, at_left, "only numbers and bools can be compared");
+        } else {
+            issues = expect_type(c, at_right, b, a, issues);
+        }
+    } else {
+        issues = expect_type(c, at_left, a, u64_type(), issues);
+        issues = expect_type(c, at_right, b, u64_type(), issues);
+        if equal(op, "+") || equal(op, "-") || equal(op, "*") || equal(op, "/") || equal(op, "%") {
+            kind = u64_type();
+        }
+    }
+    Got { kind: kind, issues: issues }
+}
+
+// len, pop, push and the file functions
+fn type_builtin(c: Ctx, i: u64, name: [u64], types: [Type], found: [Issue]) -> (out: Got)
+    effects { alloc }
+{
+    let first_arg = kid(c, i, 0);
+    let a = of(types, first_arg);
+    let b = of(types, kid(c, i, 1));
+    let at = where_is(c, first_arg);
+    let text_type = list_of(u64_type());
+    let mut issues = found;
+    let mut kind = bool_type();
+    if equal(name, "len") || equal(name, "pop") || equal(name, "push") {
+        if a.depth == 0 && a.base != 1000002 {
+            issues = note(issues, at, "expected a list");
+        }
+        if equal(name, "len") {
+            kind = u64_type();
+        } else if equal(name, "pop") {
+            if a.base == 1000001 {
+                issues = note(issues, at, "an empty list has nothing to remove");
+            }
+            kind = a;
+        } else if a.base == 1000001 {
+            if b.base == 1000000 || b.base == 1000001 {
+                issues = note(issues, at, "cannot tell what this list holds");
+            }
+            kind = list_of(b);
+        } else {
+            issues = expect_type(c, at, b, item_of(a), issues);
+            kind = a;
+        }
+    } else {
+        issues = expect_type(c, at, a, text_type, issues);
+        if equal(name, "read_file") {
+            kind = list_of(text_type);
+        } else if equal(name, "write_file") {
+            issues = expect_type(c, at, b, text_type, issues);
+        }
+    }
+    Got { kind: kind, issues: issues }
+}
+
+fn type_call(c: Ctx, i: u64, types: [Type], found: [Issue]) -> (out: Got)
+    effects { alloc }
+{
+    let name = node_text(c, i);
+    let args = kids(c, i);
+    let mut issues = found;
+    let mut kind = bad_type();
+    if equal(name, "len") || equal(name, "pop") || equal(name, "push")
+        || equal(name, "read_file") || equal(name, "write_file") || equal(name, "print") {
+        let got = type_builtin(c, i, name, types, issues);
+        kind = got.kind;
+        issues = got.issues;
+    } else {
+        // An unknown name or a wrong count is reported by the effect rules.
+        let k = find_sig(c.sigs, name);
+        if k < len(c.sigs) {
+            let sig = c.sigs[k];
+            let mut j = 0;
+            while j < len(args) && j < len(sig.params)
+                invariant { j <= len(args) }
+                decreases { len(args) - j }
+            {
+                let arg = args[j];
+                issues = expect_type(c, where_is(c, arg), of(types, arg), sig.params[j], issues);
+                j = j + 1;
+            }
+            kind = sig.result;
+        }
+    }
+    Got { kind: kind, issues: issues }
+}
+
+fn type_array(c: Ctx, i: u64, types: [Type], found: [Issue]) -> (out: Got)
+    effects { alloc }
+{
+    let items_ = kids(c, i);
+    let mut issues = found;
+    let mut kind = Type { base: 1000001, depth: 1 };
+    if len(items_) > 0 {
+        let head = of(types, items_[0]);
+        if head.base == 1000000 || head.base == 1000001 {
+            issues = note(issues, where_is(c, i), "cannot tell what this list holds");
+        }
+        let mut j = 1;
+        while j < len(items_)
+            decreases { len(items_) - j }
+        {
+            let item = items_[j];
+            issues = expect_type(c, where_is(c, item), of(types, item), head, issues);
+            j = j + 1;
+        }
+        kind = list_of(head);
+    }
+    Got { kind: kind, issues: issues }
+}
+
+fn type_index(c: Ctx, i: u64, types: [Type], found: [Issue]) -> (out: Got)
+    effects { alloc }
+{
+    let base = of(types, kid(c, i, 0));
+    let at = kid(c, i, 1);
+    let mut issues = expect_type(c, where_is(c, at), of(types, at), u64_type(), found);
+    let mut kind = bad_type();
+    if base.base == 1000001 {
+        issues = note(issues, where_is(c, i), "an empty list has nothing to read");
+    } else if base.depth > 0 {
+        kind = item_of(base);
+    } else if base.base != 1000002 {
+        issues = note(issues, where_is(c, i), "expected a list");
+    }
+    Got { kind: kind, issues: issues }
+}
+
+// The declaration a type refers to, or len(decls) for u64, bool and lists.
+fn decl_of(c: Ctx, t: Type) -> (out: u64)
+    ensures { out <= len(c.decls) }
+    effects {}
+{
+    if t.depth == 0 && t.base >= 2 && t.base - 2 < len(c.decls) {
+        t.base - 2
+    } else {
+        len(c.decls)
+    }
+}
+
+fn type_field(c: Ctx, i: u64, types: [Type], found: [Issue]) -> (out: Got)
+    effects { alloc }
+{
+    let base = of(types, kid(c, i, 0));
+    let k = decl_of(c, base);
+    let name = node_text(c, i);
+    let mut issues = found;
+    let mut kind = bad_type();
+    let mut known = false;
+    if k < len(c.decls) {
+        let decl = c.decls[k];
+        let m = find_member(decl.members, name);
+        if !decl.variants && m < len(decl.members) {
+            kind = decl.members[m].kind;
+            known = true;
+        }
+    }
+    if !known && base.base != 1000002 {
+        issues = note(issues, where_is(c, i), join("there is no field ", name));
+    }
+    Got { kind: kind, issues: issues }
+}
+
+fn type_struct(c: Ctx, i: u64, types: [Type], found: [Issue]) -> (out: Got)
+    effects { alloc }
+{
+    let name = node_text(c, i);
+    let k = find_type(c.decls, name);
+    let inits = kids(c, i);
+    let mut issues = found;
+    let mut kind = bad_type();
+    if k < len(c.decls) && k < 1000 {
+        let decl = c.decls[k];
+        kind = plain(k + 2);
+        let mut given: [[u64]] = [];
+        let mut j = 0;
+        while j < len(inits)
+            invariant { j <= len(inits) }
+            decreases { len(inits) - j }
+        {
+            let init = inits[j];
+            let field = node_text(c, init);
+            given = push(given, field);
+            let m = find_member(decl.members, field);
+            if m < len(decl.members) {
+                issues = expect_type(c, where_is(c, init), of(types, init), decl.members[m].kind, issues);
+            }
+            j = j + 1;
+        }
+        let mut complete = len(given) == len(decl.members);
+        let mut m2 = 0;
+        while m2 < len(decl.members)
+            invariant { m2 <= len(decl.members) }
+            decreases { len(decl.members) - m2 }
+        {
+            if !listed(given, decl.members[m2].name) { complete = false; }
+            m2 = m2 + 1;
+        }
+        if !complete {
+            issues = note(issues, where_is(c, i), join(name, " needs each of its fields once"));
+        }
+    }
+    Got { kind: kind, issues: issues }
+}
+
+fn type_variant(c: Ctx, i: u64, types: [Type], found: [Issue]) -> (out: Got)
+    effects { alloc }
+{
+    let name = node_text(c, i);
+    let k = find_type(c.decls, name);
+    let label = node_text(c, kid(c, i, 0));
+    let payload = kid(c, i, 1);
+    let given = payload < len(c.nodes);
+    let mut issues = found;
+    let mut kind = bad_type();
+    let mut known = false;
+    if k < len(c.decls) && k < 1000 {
+        let decl = c.decls[k];
+        let m = find_member(decl.members, label);
+        if decl.variants && m < len(decl.members) {
+            known = true;
+            kind = plain(k + 2);
+            let member_ = decl.members[m];
+            if member_.typed != given {
+                issues = note(issues, where_is(c, i), join("wrong number of values for ", label));
+            } else if given {
+                issues = expect_type(c, where_is(c, payload), of(types, payload), member_.kind, issues);
+            }
+        }
+    }
+    if !known {
+        issues = note(issues, where_is(c, i), join("there is no variant ", label));
+    }
+    Got { kind: kind, issues: issues }
+}
+
+// The one type shared by two branches.
+fn either(c: Ctx, at: u64, a: Type, b: Type, found: [Issue]) -> (out: Got)
+    effects { alloc }
+{
+    let mut issues = found;
+    let mut kind = a;
+    if a.base == 1000001 || a.base == 1000002 {
+        kind = b;
+        issues = expect_type(c, at, a, b, issues);
+    } else {
+        issues = expect_type(c, at, b, a, issues);
+    }
+    Got { kind: kind, issues: issues }
+}
+
+fn type_if(c: Ctx, i: u64, types: [Type], statement_: bool, found: [Issue]) -> (out: Got)
+    effects { alloc }
+{
+    let test = kid(c, i, 0);
+    let then = kid(c, i, 1);
+    let other = kid(c, i, 2);
+    let mut issues = expect_type(c, where_is(c, test), of(types, test), bool_type(), found);
+    let mut kind = no_type();
+    if !statement_ {
+        let a = of(types, then);
+        let b = of(types, other);
+        if other >= len(c.nodes) {
+            issues = note(issues, where_is(c, i), "this if needs an else with a value");
+            kind = bad_type();
+        } else if a.base == 1000000 || b.base == 1000000 {
+            issues = note(issues, where_is(c, i), "every branch needs a value");
+            kind = bad_type();
+        } else {
+            let got = either(c, where_is(c, other), a, b, issues);
+            kind = got.kind;
+            issues = got.issues;
+        }
+    }
+    Got { kind: kind, issues: issues }
+}
+
+fn type_match(c: Ctx, i: u64, types: [Type], statement_: bool, found: [Issue]) -> (out: Got)
+    effects { alloc }
+{
+    let parts = kids(c, i);
+    let subject = of(types, kid(c, i, 0));
+    let k = decl_of(c, subject);
+    let mut issues = found;
+    let mut members_: [Member] = [];
+    let mut enum_name: [u64] = [];
+    let mut is_enum = false;
+    if k < len(c.decls) {
+        let decl = c.decls[k];
+        members_ = decl.members;
+        enum_name = decl.name;
+        is_enum = decl.variants;
+    }
+    if !is_enum && subject.base != 1000002 {
+        issues = note(issues, where_is(c, i), "match needs an enum");
+    }
+    let mut covered: [[u64]] = [];
+    let mut wildcard = false;
+    let mut kind = Type { base: 1000002, depth: 0 };
+    let mut j = 1;
+    while j < len(parts) && is_enum
+        decreases { len(parts) - j }
+    {
+        let arm = parts[j];
+        let pattern = node_text(c, arm);
+        let at = where_is(c, arm);
+        if wildcard { issues = note(issues, at, "_ must be the last arm"); }
+        if equal(pattern, "_") {
+            wildcard = true;
+        } else {
+            let label = node_text(c, kid(c, arm, 0));
+            let m = find_member(members_, label);
+            if !equal(pattern, enum_name) || m >= len(members_) {
+                issues = note(issues, at, join("there is no variant ", label));
+            } else {
+                if listed(covered, label) {
+                    issues = note(issues, at, join(label, " is covered twice"));
+                }
+                covered = push(covered, label);
+                let bound = kid(c, arm, 2) < len(c.nodes);
+                if bound != members_[m].typed {
+                    issues = note(issues, at, join("wrong number of names for ", label));
+                }
+            }
+        }
+        if !statement_ {
+            let t = of(types, arm);
+            if t.base == 1000000 {
+                issues = note(issues, at, "every arm of this match needs a value");
+            } else if kind.base == 1000002 {
+                kind = t;
+            } else {
+                let got = either(c, at, kind, t, issues);
+                kind = got.kind;
+                issues = got.issues;
+            }
+        }
+        j = j + 1;
+    }
+    let mut m3 = 0;
+    let mut missing = false;
+    while m3 < len(members_)
+        invariant { m3 <= len(members_) }
+        decreases { len(members_) - m3 }
+    {
+        if is_enum && !wildcard && !missing && !listed(covered, members_[m3].name) {
+            missing = true;
+            issues = note(issues, where_is(c, i), join("match does not cover ", members_[m3].name));
+        }
+        m3 = m3 + 1;
+    }
+    if statement_ { kind = no_type(); }
+    Got { kind: kind, issues: issues }
+}
+
+fn type_while(c: Ctx, i: u64, types: [Type], found: [Issue]) -> (out: Got)
+    effects { alloc }
+{
+    let parts = kids(c, i);
+    let mut issues = found;
+    if len(parts) > 0 {
+        let test = parts[0];
+        issues = expect_type(c, where_is(c, test), of(types, test), bool_type(), issues);
+        let body = parts[len(parts) - 1];
+        match kind_at(c, body) {
+            Kind::ValueBlock => {
+                issues = note(issues, where_is(c, i), "a loop body cannot end in a value");
+            }
+            _ => {}
+        }
+    }
+    Got { kind: no_type(), issues: issues }
+}
+
+// The type a binding in `E::V(name) => ..` gets.
+fn payload_type(c: Ctx, arm: u64, types: [Type]) -> (out: Type)
+    effects { alloc }
+{
+    let subject = of(types, kid(c, parent_of(c, arm), 0));
+    let k = decl_of(c, subject);
+    let label = node_text(c, kid(c, arm, 0));
+    let mut kind = bad_type();
+    if k < len(c.decls) {
+        let decl = c.decls[k];
+        let m = find_member(decl.members, label);
+        if m < len(decl.members) { kind = decl.members[m].kind; }
+    }
+    kind
+}
+
+fn is_binding(c: Ctx, i: u64) -> (yes: bool)
+    effects { alloc }
+{
+    let p = parent_of(c, i);
+    let arm = match kind_at(c, p) { Kind::Arm => true, _ => false };
+    arm && kid(c, p, 1) == i && kid(c, p, 2) < len(c.nodes)
+}
+
+fn declare(locals: [Local], name: [u64], kind: Type, at: u64, mutable: bool) -> (out: [Local])
+    effects { alloc }
+{
+    push(locals, Local { name: name, kind: kind, at: at, mutable: mutable, result: false })
+}
+
+// ---- one pass over the tree
+
+fn check_types(c: Ctx) -> (out: [Issue])
+    effects { alloc }
+{
+    let mut types: [Type] = [];
+    let mut locals: [Local] = [];
+    let mut issues: [Issue] = [];
+    let mut i = 0;
+    while i < len(c.nodes)
+        invariant { i <= len(c.nodes) }
+        decreases { len(c.nodes) - i }
+    {
+        let at = c.nodes[i].from;
+        let mut kind = no_type();
+        let mut got = Got { kind: no_type(), issues: issues };
+        let mut used = false;    // did a rule fill in `got`?
+        match c.nodes[i].kind {
+            Kind::Int => { kind = u64_type(); }
+            Kind::Bool => { kind = bool_type(); }
+            Kind::Text => { kind = list_of(u64_type()); }
+            Kind::Type => {
+                kind = read_type(c.s, c.nodes[i], c.decls);
+                if kind.base == 1000002 { issues = note(issues, at, "unknown type"); }
+            }
+            Kind::Var => {
+                let name = node_text(c, i);
+                let k = find_local(locals, name, under_ensures(c, i));
+                if k < len(locals) {
+                    kind = locals[k].kind;
+                } else {
+                    kind = bad_type();
+                    issues = note(issues, at, join("unknown name ", name));
+                }
+            }
+            Kind::Not => {
+                let inner = kid(c, i, 0);
+                issues = expect_type(c, where_is(c, inner), of(types, inner), bool_type(), issues);
+                kind = bool_type();
+            }
+            Kind::Init => { kind = of(types, kid(c, i, 0)); }
+            Kind::Binary => {
+                got = type_binary(c, i, types, issues);
+                used = true;
+            }
+            Kind::Call => {
+                got = type_call(c, i, types, issues);
+                used = true;
+            }
+            Kind::Array => {
+                got = type_array(c, i, types, issues);
+                used = true;
+            }
+            Kind::Index => {
+                got = type_index(c, i, types, issues);
+                used = true;
+            }
+            Kind::Field => {
+                got = type_field(c, i, types, issues);
+                used = true;
+            }
+            Kind::Struct => {
+                got = type_struct(c, i, types, issues);
+                used = true;
+            }
+            Kind::Variant => {
+                got = type_variant(c, i, types, issues);
+                used = true;
+            }
+            Kind::If => {
+                got = type_if(c, i, types, false, issues);
+                used = true;
+            }
+            Kind::When => {
+                got = type_if(c, i, types, true, issues);
+                used = true;
+            }
+            Kind::Match => {
+                got = type_match(c, i, types, false, issues);
+                used = true;
+            }
+            Kind::Cases => {
+                got = type_match(c, i, types, true, issues);
+                used = true;
+            }
+            Kind::While => {
+                got = type_while(c, i, types, issues);
+                used = true;
+            }
+            Kind::Invariant => {
+                let inner = kid(c, i, 0);
+                issues = expect_type(c, where_is(c, inner), of(types, inner), bool_type(), issues);
+            }
+            Kind::Requires => {
+                let inner = kid(c, i, 0);
+                issues = expect_type(c, where_is(c, inner), of(types, inner), bool_type(), issues);
+            }
+            Kind::Ensures => {
+                let inner = kid(c, i, 0);
+                issues = expect_type(c, where_is(c, inner), of(types, inner), bool_type(), issues);
+            }
+            Kind::Decreases => {
+                let inner = kid(c, i, 0);
+                issues = expect_type(c, where_is(c, inner), of(types, inner), u64_type(), issues);
+            }
+            Kind::Name => {
+                if is_binding(c, i) {
+                    let name = node_text(c, i);
+                    if find_local(locals, name, false) < len(locals) {
+                        issues = note(issues, at, join(name, " is already declared"));
+                    }
+                    let bound = payload_type(c, parent_of(c, i), types);
+                    locals = declare(locals, name, bound, i, false);
+                }
+            }
+            Kind::Param => {
+                let name = node_text(c, i);
+                if find_local(locals, name, true) < len(locals) {
+                    issues = note(issues, at, join(name, " is already declared"));
+                }
+                locals = declare(locals, name, of(types, kid(c, i, 0)), i, false);
+            }
+            Kind::Result => {
+                let name = node_text(c, i);
+                if find_local(locals, name, true) < len(locals) {
+                    issues = note(issues, at, join(name, " is already declared"));
+                }
+                let k = of(types, kid(c, i, 0));
+                locals = push(locals, Local { name: name, kind: k, at: i, mutable: false, result: true });
+            }
+            Kind::Let => {
+                got = type_let(c, i, types, locals, issues);
+                used = true;
+                locals = declare(locals, node_text(c, i), got.kind, i, false);
+            }
+            Kind::LetMut => {
+                got = type_let(c, i, types, locals, issues);
+                used = true;
+                locals = declare(locals, node_text(c, i), got.kind, i, true);
+            }
+            Kind::Assign => {
+                let name = node_text(c, i);
+                let value = kid(c, i, 0);
+                let k = find_local(locals, name, false);
+                if k < len(locals) {
+                    let local = locals[k];
+                    if !local.mutable || inside_value(c, i, local.at) {
+                        issues = note(issues, at, join(name, " is not a mutable variable here"));
+                    }
+                    issues = expect_type(c, where_is(c, value), of(types, value), local.kind, issues);
+                } else {
+                    issues = note(issues, at, join("unknown name ", name));
+                }
+            }
+            Kind::ValueBlock => {
+                let parts = kids(c, i);
+                if len(parts) > 0 { kind = of(types, parts[len(parts) - 1]); }
+                locals = leave(c, i, locals);
+            }
+            Kind::Block => { locals = leave(c, i, locals); }
+            Kind::Arm => {
+                let parts = kids(c, i);
+                if len(parts) > 0 { kind = of(types, parts[len(parts) - 1]); }
+                locals = leave(c, i, locals);
+            }
+            Kind::Function => {
+                let parts = kids(c, i);
+                if len(parts) > 0 {
+                    let body = parts[len(parts) - 1];
+                    // Its own signature: an imported main shares the name.
+                    let own = signature(c, i);
+                    issues = expect_type(c, where_is(c, body), of(types, body), own.result, issues);
+                }
+                locals = [];
+            }
+            Kind::Extern => { locals = []; }
+            _ => {}
+        }
+        if used {
+            kind = got.kind;
+            issues = got.issues;
+        }
+        types = push(types, kind);
+        i = i + 1;
+    }
+    issues
+}
+
+// Leaving a block or an arm forgets what was declared inside it.
+fn leave(c: Ctx, i: u64, locals: [Local]) -> (out: [Local])
+    effects {}
+{
+    let mut kept = locals;
+    let begin = if i < len(c.first) { c.first[i] } else { i };
+    while len(kept) > 0 && kept[len(kept) - 1].at >= begin
+        decreases { len(kept) }
+    {
+        kept = pop(kept);
+    }
+    kept
+}
+
+// The type a let gives its name.
+fn type_let(c: Ctx, i: u64, types: [Type], locals: [Local], found: [Issue]) -> (out: Got)
+    effects { alloc }
+{
+    let parts = kids(c, i);
+    let name = node_text(c, i);
+    let at = where_is(c, i);
+    let mut issues = found;
+    let mut kind = bad_type();
+    if find_local(locals, name, false) < len(locals) {
+        issues = note(issues, at, join(name, " is already declared"));
+    }
+    if len(parts) == 2 {
+        kind = of(types, parts[0]);
+        issues = expect_type(c, at, of(types, parts[1]), kind, issues);
+    } else if len(parts) == 1 {
+        kind = of(types, parts[0]);
+        if kind.base == 1000000 || kind.base == 1000001 {
+            issues = note(issues, at, join("write the type of ", name));
+            kind = bad_type();
+        }
+    }
+    Got { kind: kind, issues: issues }
+}
+
+fn type_program(s: [u64], nodes: [Node]) -> (out: [Issue])
+    effects { alloc }
+{
+    let first = starts(nodes);
+    let parents = parents_of(nodes);
+    let names = type_names(s, nodes);
+    let early = Ctx { s: s, nodes: nodes, first: first, parents: parents, decls: names, sigs: [] };
+    let decls = type_table(early);
+    let middle = Ctx { s: s, nodes: nodes, first: first, parents: parents, decls: decls, sigs: [] };
+    let sigs = signatures(middle);
+    check_types(Ctx { s: s, nodes: nodes, first: first, parents: parents, decls: decls, sigs: sigs })
+}
+
+fn report_all(program: Loaded, path: [u64], summary: Summary, issues: [Issue]) -> (status: u64)
+    effects { alloc, io }
+{
+    let mut heard = true;
+    let mut i = 0;
+    while i < len(issues)
+        invariant { i <= len(issues) }
+        decreases { len(issues) - i }
+    {
+        let line = join(place(program, issues[i].at), issues[i].message);
+        heard = print(line) && heard;
+        i = i + 1;
+    }
+    let mut j = 0;
+    while j < len(summary.problems)
+        invariant { j <= len(summary.problems) }
+        decreases { len(summary.problems) - j }
+    {
+        let p = summary.problems[j];
+        let line = join(place(program, p.at), describe(p));
+        heard = print(line) && heard;
+        j = j + 1;
+    }
+    let clean = len(issues) == 0 && len(summary.problems) == 0;
+    if clean {
+        let start = join(path, ": no problems found (");
+        let line = join(join(start, digits(summary.functions)), " functions)");
+        heard = print(line);
+    }
+    if !heard { 2 } else if clean { 0 } else { 1 }
+}
+
+fn main(path: [u64]) -> (status: u64)
+    effects { alloc, fs, io }
+{
+    let program = load(path);
+    if !program.ok {
+        let told = print(join("cannot read the files of ", path));
+        2
+    } else {
+        match parse_program(program.source) {
+            Output::Tree(nodes) => {
+                let summary = check_program(program.source, nodes);
+                let issues = type_program(program.source, nodes);
+                report_all(program, path, summary, issues)
+            }
+            Output::Error(at) => {
+                let told = print(join(place(program, at), "cannot parse this"));
+                2
+            }
+        }
+    }
+}
