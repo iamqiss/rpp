@@ -1,0 +1,1342 @@
+// The R++ compiler, written in R++. It checks a program and writes it as C to
+// build/out.c. Run it from the folder that holds runtime/ and build/.
+//   build/compile examples/compile.rpp && clang build/out.c -o build/stage1
+// It has no prover yet: every check is left to run time.
+//
+// The tree lists children before parents, so one pass in order writes the C.
+// Text that belongs before or after a child is added as the pass gets there.
+// Where C needs another order than the tree has, it jumps with goto.
+import "check.rpp";
+
+struct Gen {
+    c: Ctx,
+    types: [Type],
+    lines: [u64],     // the line number of every byte of the source
+}
+
+// ---- text
+
+fn add(out: [u64], piece: [u64]) -> (more: [u64])
+    effects { alloc }
+{
+    join(out, piece)
+}
+
+fn line(out: [u64], piece: [u64]) -> (more: [u64])
+    effects { alloc }
+{
+    let whole = join(out, piece);
+    push(whole, 10)
+}
+
+fn cat3(a: [u64], b: [u64], c: [u64]) -> (out: [u64])
+    effects { alloc }
+{
+    join(join(a, b), c)
+}
+
+// "text" as C writes it. R++ strings cannot hold a quote themselves.
+fn quoted(piece: [u64]) -> (out: [u64])
+    effects { alloc }
+{
+    let start = join([34], piece);
+    push(start, 34)
+}
+
+fn tag(prefix: [u64], i: u64) -> (out: [u64])
+    effects { alloc }
+{
+    join(prefix, digits(i))
+}
+
+fn temp(i: u64) -> (out: [u64])
+    effects { alloc }
+{
+    tag("t", i)
+}
+
+// ---- looking things up
+
+fn type_at_node(g: Gen, i: u64) -> (out: Type)
+    effects {}
+{
+    of(g.types, i)
+}
+
+fn line_number(g: Gen, i: u64) -> (out: [u64])
+    effects { alloc }
+{
+    let at = where_is(g.c, i);
+    let mut number = 0;
+    if at < len(g.lines) { number = g.lines[at]; }
+    digits(number)
+}
+
+fn number_lines(s: [u64]) -> (out: [u64])
+    effects { alloc }
+{
+    let mut found: [u64] = [];
+    let mut here = 1;
+    let mut i = 0;
+    while i < len(s)
+        invariant { i <= len(s) && here <= i + 1 }
+        decreases { len(s) - i }
+    {
+        found = push(found, here);
+        if s[i] == 10 && here < len(s) { here = here + 1; }
+        i = i + 1;
+    }
+    found
+}
+
+fn ctype(c: Ctx, t: Type, spec: bool) -> (out: [u64])
+    effects { alloc }
+{
+    let mut name: [u64] = "uint64_t";
+    if t.depth > 0 {
+        name = "rt_slice";
+    } else if t.base == 1 {
+        name = "bool";
+    } else if t.base >= 2 && t.base - 2 < len(c.decls) {
+        name = join("rpps_", c.decls[t.base - 2].name);
+    } else if spec {
+        name = "rt_num";
+    }
+    name
+}
+
+fn is_number(t: Type) -> (yes: bool)
+    effects {}
+{
+    t.base == 0 && t.depth == 0
+}
+
+// "T name = value;"
+fn declare_c(c: Ctx, t: Type, spec: bool, name: [u64], value: [u64]) -> (out: [u64])
+    effects { alloc }
+{
+    let head = cat3(ctype(c, t, spec), " ", name);
+    cat3(head, " = ", join(value, ";"))
+}
+
+// The C expression that holds the value of node i.
+fn value_of(g: Gen, i: u64, spec: bool) -> (out: [u64])
+    effects { alloc }
+{
+    let t = type_at_node(g, i);
+    match kind_at(g.c, i) {
+        Kind::Int => {
+            let number = cat3("UINT64_C(", node_text(g.c, i), ")");
+            if spec { cat3("((rt_num)", number, ")") } else { number }
+        }
+        Kind::Bool => node_text(g.c, i),
+        Kind::Var => {
+            let name = join("v_", node_text(g.c, i));
+            if spec && is_number(t) { cat3("((rt_num)", name, ")") } else { name }
+        }
+        Kind::Init => temp(i),
+        _ => temp(i),
+    }
+}
+
+// "if (!(value)) rt_fail(line, message);"
+fn check_line(g: Gen, child: u64, message: [u64], out: [u64]) -> (more: [u64])
+    effects { alloc }
+{
+    let test = cat3("if (!(", value_of(g, child, true), ")) rt_fail(");
+    let call = cat3(test, line_number(g, child), ", ");
+    line(out, cat3(call, quoted(message), ");"))
+}
+
+// Which child of its parent a node is.
+fn position(c: Ctx, i: u64) -> (out: u64)
+    effects { alloc }
+{
+    let all = kids(c, parent_of(c, i));
+    let mut found = 0;
+    let mut k = 0;
+    while k < len(all)
+        invariant { k <= len(all) }
+        decreases { len(all) - k }
+    {
+        if all[k] == i { found = k; }
+        k = k + 1;
+    }
+    found
+}
+
+// The function a node is in, or len(nodes).
+fn function_of(c: Ctx, i: u64) -> (out: u64)
+    effects {}
+{
+    let mut p = i;
+    let mut steps = len(c.nodes);
+    let mut found = len(c.nodes);
+    while p < len(c.nodes) && steps > 0
+        decreases { steps }
+    {
+        if is_function(c.nodes[p].kind) { found = p; }
+        p = parent_of(c, p);
+        steps = steps - 1;
+    }
+    found
+}
+
+fn param_list(g: Gen, function: u64) -> (out: [u64])
+    effects { alloc }
+{
+    let parts = kids(g.c, function);
+    let mut text_: [u64] = [];
+    let mut i = 0;
+    while i < len(parts)
+        invariant { i <= len(parts) }
+        decreases { len(parts) - i }
+    {
+        let part = parts[i];
+        match kind_at(g.c, part) {
+            Kind::Param => {
+                if len(text_) > 0 { text_ = add(text_, ", "); }
+                let type_ = ctype(g.c, type_at_node(g, kid(g.c, part, 0)), false);
+                text_ = add(text_, cat3(type_, " v_", node_text(g.c, part)));
+            }
+            _ => {}
+        }
+        i = i + 1;
+    }
+    if len(text_) == 0 { "void" } else { text_ }
+}
+
+fn argument_names(g: Gen, function: u64) -> (out: [u64])
+    effects { alloc }
+{
+    let parts = kids(g.c, function);
+    let mut text_: [u64] = [];
+    let mut i = 0;
+    while i < len(parts)
+        invariant { i <= len(parts) }
+        decreases { len(parts) - i }
+    {
+        let part = parts[i];
+        match kind_at(g.c, part) {
+            Kind::Param => {
+                if len(text_) > 0 { text_ = add(text_, ", "); }
+                text_ = add(text_, join("v_", node_text(g.c, part)));
+            }
+            _ => {}
+        }
+        i = i + 1;
+    }
+    text_
+}
+
+// The first child of a function with this kind, or len(nodes).
+fn part_of(c: Ctx, parent: u64, result: bool) -> (out: u64)
+    effects { alloc }
+{
+    let parts = kids(c, parent);
+    let mut found = len(c.nodes);
+    let mut i = 0;
+    while i < len(parts)
+        invariant { i <= len(parts) }
+        decreases { len(parts) - i }
+    {
+        match kind_at(c, parts[i]) {
+            Kind::Result => { if result { found = parts[i]; } }
+            _ => {}
+        }
+        i = i + 1;
+    }
+    found
+}
+
+fn signature_c(g: Gen, function: u64, prefix: [u64]) -> (out: [u64])
+    effects { alloc }
+{
+    let result = part_of(g.c, function, true);
+    let type_ = ctype(g.c, type_at_node(g, kid(g.c, result, 0)), false);
+    let name = join(prefix, node_text(g.c, function));
+    let head = cat3(type_, " ", name);
+    cat3(head, "(", join(param_list(g, function), ")"))
+}
+
+// ---- before a subtree begins
+
+fn open_child(g: Gen, i: u64, p: u64, spec: bool, out: [u64]) -> (more: [u64])
+    effects { alloc }
+{
+    let mut text_ = out;
+    let n = position(g.c, i);
+    match kind_at(g.c, p) {
+        Kind::If => {
+            if n == 1 {
+                text_ = line(text_, cat3("if (", value_of(g, kid(g.c, p, 0), spec), ") {"));
+            } else if n == 2 {
+                text_ = line(text_, "} else {");
+            }
+        }
+        Kind::When => {
+            if n == 1 {
+                text_ = line(text_, cat3("if (", value_of(g, kid(g.c, p, 0), spec), ") {"));
+            } else if n == 2 {
+                text_ = line(text_, "} else {");
+            }
+        }
+        Kind::Binary => {
+            let op = node_text(g.c, p);
+            if n == 1 && (equal(op, "&&") || equal(op, "||")) {
+                let left = value_of(g, kid(g.c, p, 0), spec);
+                let held = cat3("bool ", temp(p), " = ");
+                text_ = line(text_, cat3(held, left, ";"));
+                let start = if equal(op, "&&") { "if (" } else { "if (!" };
+                text_ = line(text_, cat3(start, temp(p), ") {"));
+            }
+        }
+        Kind::Match => {
+            if n > 0 { text_ = open_arm(g, i, p, n, spec, text_); }
+        }
+        Kind::Cases => {
+            if n > 0 { text_ = open_arm(g, i, p, n, spec, text_); }
+        }
+        Kind::Arm => {    // the body of an arm that binds a name
+            let parts = kids(g.c, p);
+            if len(parts) == 3 && n == 2 {
+                let match_ = parent_of(g.c, p);
+                let subject = value_of(g, kid(g.c, match_, 0), spec);
+                let variant = node_text(g.c, kid(g.c, p, 0));
+                let binding = kid(g.c, p, 1);
+                let value = cat3(subject, ".u.p_", variant);
+                let name = join("v_", node_text(g.c, binding));
+                let t = type_at_node(g, p);
+                let subject_type = type_at_node(g, kid(g.c, match_, 0));
+                let k = decl_of(g.c, subject_type);
+                let mut bound = t;
+                if k < len(g.c.decls) {
+                    let decl = g.c.decls[k];
+                    let m = find_member(decl.members, variant);
+                    if m < len(decl.members) { bound = decl.members[m].kind; }
+                }
+                text_ = line(text_, declare_c(g.c, bound, false, name, value));
+            }
+        }
+        Kind::While => {
+            let parts = kids(g.c, p);
+            if n == 0 {
+                text_ = line(text_, cat3("goto ", tag("skip", i), ";"));
+                text_ = line(text_, cat3(tag("cond", p), ":", " {"));
+            } else if len(parts) > 0 && n == len(parts) - 1 {
+                text_ = loop_top(g, p, text_);
+            } else {
+                text_ = line(text_, cat3("goto ", tag("skip", i), ";"));
+                text_ = line(text_, cat3(tag("go", i), ":", " {"));
+            }
+        }
+        _ => {}
+    }
+    text_
+}
+
+// Each arm of a match is one branch of an if chain on the tag.
+fn open_arm(g: Gen, i: u64, p: u64, n: u64, spec: bool, out: [u64]) -> (more: [u64])
+    effects { alloc }
+{
+    let parts = kids(g.c, p);
+    let subject = value_of(g, kid(g.c, p, 0), spec);
+    let t = type_at_node(g, kid(g.c, p, 0));
+    let k = decl_of(g.c, t);
+    let mut enum_: [u64] = [];
+    if k < len(g.c.decls) { enum_ = g.c.decls[k].name; }
+    let variant = node_text(g.c, kid(g.c, i, 0));
+    let constant_ = cat3(cat3("rppv_", enum_, "__"), variant, "");
+    let test = cat3(subject, ".tag == ", constant_);
+    let last = len(parts) > 0 && n == len(parts) - 1;
+    let start = if n == 1 && last {
+        "{"
+    } else if n == 1 {
+        cat3("if (", test, ") {")
+    } else if last {
+        "} else {"
+    } else {
+        cat3("} else if (", test, ") {")
+    };
+    line(out, start)
+}
+
+// Before the body of a loop: the invariants, the measure if a round has just
+// ended, the condition, and then the measure again.
+fn loop_top(g: Gen, p: u64, out: [u64]) -> (more: [u64])
+    effects { alloc }
+{
+    let parts = kids(g.c, p);
+    let mut text_ = out;
+    let mut measure = len(g.c.nodes);
+    let mut i = 1;
+    while len(parts) > 0 && i < len(parts) - 1
+        decreases { len(parts) - i }
+    {
+        let part = parts[i];
+        match kind_at(g.c, part) {
+            Kind::Decreases => { measure = part; }
+            _ => {
+                text_ = line(text_, cat3("goto ", tag("go", part), ";"));
+                text_ = line(text_, cat3(tag("aft", part), ":", " ;"));
+            }
+        }
+        i = i + 1;
+    }
+    let mut first_visit: [u64] = [];
+    let mut second_visit: [u64] = [];
+    if measure < len(g.c.nodes) {
+        let jump = cat3(" = 1; goto ", tag("go", measure), "; } ");
+        let start = cat3("if (", tag("ran", p), ") { ");
+        first_visit = cat3(start, tag("phase", p), cat3(jump, tag("one", p), ": ;"));
+        let again = cat3(" = 2; goto ", tag("go", measure), "; ");
+        second_visit = cat3(tag("phase", p), again, cat3(tag("two", p), ":", " ;"));
+        text_ = line(text_, first_visit);
+    }
+    text_ = line(text_, cat3("goto ", tag("cond", p), ";"));
+    text_ = line(text_, cat3(tag("body", p), ":", " ;"));
+    if len(second_visit) > 0 { text_ = line(text_, second_visit); }
+    line(text_, cat3(tag("ran", p), " = true;", ""))
+}
+
+// Declarations and braces that come before everything inside node i.
+fn open_self(g: Gen, i: u64, spec: bool, out: [u64]) -> (more: [u64])
+    effects { alloc }
+{
+    let mut text_ = out;
+    let t = type_at_node(g, i);
+    let slot = cat3(ctype(g.c, t, spec), " ", join(temp(i), ";"));
+    match kind_at(g.c, i) {
+        Kind::If => { text_ = line(text_, slot); }
+        Kind::Match => { text_ = line(text_, slot); }
+        Kind::ValueBlock => {
+            text_ = line(text_, slot);
+            text_ = line(text_, "{");
+        }
+        Kind::Block => { text_ = line(text_, "{"); }
+        Kind::While => {
+            text_ = line(text_, cat3("bool ", tag("ran", i), " = false;"));
+            text_ = line(text_, cat3("rt_num ", tag("was", i), " = 0;"));
+            text_ = line(text_, cat3("(void)", tag("ran", i), ";"));
+            text_ = line(text_, cat3("(void)", tag("was", i), ";"));
+            text_ = line(text_, cat3("int ", tag("phase", i), " = 0;"));
+            text_ = line(text_, cat3("(void)", tag("phase", i), ";"));
+            text_ = line(text_, "for (;;) {");
+        }
+        Kind::Ensures => {
+            text_ = line(text_, cat3("goto ", tag("skip", i), ";"));
+            text_ = line(text_, cat3(tag("go", i), ":", " {"));
+        }
+        Kind::Decreases => {
+            match kind_at(g.c, parent_of(g.c, i)) {
+                Kind::While => {}
+                _ => { text_ = line(text_, "if (0) {"); }
+            }
+        }
+        Kind::Function => { text_ = open_function(g, i, text_); }
+        Kind::Extern => { text_ = open_function(g, i, text_); }
+        _ => {}
+    }
+    text_
+}
+
+fn open_function(g: Gen, i: u64, out: [u64]) -> (more: [u64])
+    effects { alloc }
+{
+    let result = part_of(g.c, i, true);
+    let t = type_at_node(g, kid(g.c, result, 0));
+    let mut text_ = line(out, cat3(signature_c(g, i, "rpp_"), " {", ""));
+    let name = join("v_", node_text(g.c, result));
+    let head = cat3(ctype(g.c, t, false), " ", name);
+    text_ = line(text_, join(head, ";"));
+    line(text_, cat3("(void)", name, ";"))
+}
+
+// ---- the node itself, after its children
+
+fn emit_binary(g: Gen, i: u64, spec: bool, out: [u64]) -> (more: [u64])
+    effects { alloc }
+{
+    let op = node_text(g.c, i);
+    let a = value_of(g, kid(g.c, i, 0), spec);
+    let b = value_of(g, kid(g.c, i, 1), spec);
+    let t = type_at_node(g, i);
+    let name = temp(i);
+    let mut helper: [u64] = [];
+    if equal(op, "+") { helper = "add"; }
+    if equal(op, "-") { helper = "sub"; }
+    if equal(op, "*") { helper = "mul"; }
+    if equal(op, "/") { helper = "div"; }
+    if equal(op, "%") { helper = "mod"; }
+    let mut text_ = out;
+    if len(helper) > 0 {
+        let mut prefix: [u64] = "rt_";
+        if spec && (equal(op, "/") || equal(op, "%")) {
+            prefix = "rt_floor";
+        } else if spec {
+            prefix = "rt_c";
+        }
+        let passed = cat3(a, ", ", b);
+        let start = cat3(prefix, helper, "(");
+        let call = cat3(start, cat3(passed, ", ", line_number(g, i)), ")");
+        text_ = line(text_, declare_c(g.c, t, spec, name, call));
+    } else if !equal(op, "&&") && !equal(op, "||") {
+        let test = cat3(cat3("(", a, " "), op, cat3(" ", b, ")"));
+        text_ = line(text_, declare_c(g.c, t, spec, name, test));
+    }
+    text_
+}
+
+fn call_arguments(g: Gen, i: u64, spec: bool, fit: bool) -> (out: [u64])
+    effects { alloc }
+{
+    let args = kids(g.c, i);
+    let mut text_: [u64] = [];
+    let mut k = 0;
+    while k < len(args)
+        invariant { k <= len(args) }
+        decreases { len(args) - k }
+    {
+        let arg = args[k];
+        let mut value = value_of(g, arg, spec);
+        if fit && spec && is_number(type_at_node(g, arg)) {
+            let start = cat3("rt_fit(", value, ", ");
+            value = cat3(start, line_number(g, i), ")");
+        }
+        if k > 0 { text_ = add(text_, ", "); }
+        text_ = add(text_, value);
+        k = k + 1;
+    }
+    text_
+}
+
+fn emit_call(g: Gen, i: u64, spec: bool, out: [u64]) -> (more: [u64])
+    effects { alloc }
+{
+    let callee = node_text(g.c, i);
+    let t = type_at_node(g, i);
+    let name = temp(i);
+    let first_arg = kid(g.c, i, 0);
+    let a = value_of(g, first_arg, spec);
+    let mut text_ = out;
+    if equal(callee, "len") {
+        let count = if spec { cat3("(rt_num)", a, ".len") } else { join(a, ".len") };
+        text_ = line(text_, declare_c(g.c, t, spec, name, count));
+    } else if equal(callee, "pop") {
+        let start = cat3("rt_pop(", a, ", ");
+        text_ = line(text_, declare_c(g.c, t, spec, name, cat3(start, line_number(g, i), ")")));
+    } else if equal(callee, "push") {
+        let item = kid(g.c, i, 1);
+        let slot = tag("item", i);
+        let item_type = type_at_node(g, item);
+        text_ = line(text_, declare_c(g.c, item_type, false, slot, value_of(g, item, spec)));
+        let start = cat3("rt_push(", a, ", &");
+        let call = cat3(start, slot, cat3(", sizeof ", slot, ")"));
+        text_ = line(text_, declare_c(g.c, t, spec, name, call));
+    } else if equal(callee, "read_file") || equal(callee, "write_file") || equal(callee, "print") {
+        let start = cat3("rt_", callee, "(");
+        let call = cat3(start, call_arguments(g, i, spec, false), ")");
+        text_ = line(text_, declare_c(g.c, t, false, name, call));
+    } else {
+        let start = cat3("rpp_", callee, "(");
+        let call = cat3(start, call_arguments(g, i, spec, true), ")");
+        text_ = line(text_, declare_c(g.c, t, spec, name, call));
+    }
+    text_
+}
+
+fn all_numbers(c: Ctx, i: u64) -> (yes: bool)
+    effects { alloc }
+{
+    let parts = kids(c, i);
+    let mut found = true;
+    let mut k = 0;
+    while k < len(parts)
+        invariant { k <= len(parts) }
+        decreases { len(parts) - k }
+    {
+        match kind_at(c, parts[k]) {
+            Kind::Int => {}
+            _ => { found = false; }
+        }
+        k = k + 1;
+    }
+    found
+}
+
+fn emit_array(g: Gen, i: u64, spec: bool, out: [u64]) -> (more: [u64])
+    effects { alloc }
+{
+    let parts = kids(g.c, i);
+    let name = temp(i);
+    let count = digits(len(parts));
+    let mut text_ = out;
+    if len(parts) == 0 {
+        text_ = line(text_, cat3("rt_slice ", name, " = {0, 0, 0};"));
+    } else if all_numbers(g.c, i) {
+        let head = cat3("rt_slice ", name, " = {");
+        text_ = line(text_, cat3(head, tag("s", i), cat3(", ", count, ", 0};")));
+    } else {
+        let buffer = tag("a", i);
+        let type_ = ctype(g.c, type_at_node(g, parts[0]), false);
+        let head = cat3(type_, " *", buffer);
+        let size = cat3(cat3(" = rt_alloc(", count, " * sizeof *"), buffer, ");");
+        text_ = line(text_, join(head, size));
+        let mut k = 0;
+        while k < len(parts)
+            invariant { k <= len(parts) }
+            decreases { len(parts) - k }
+        {
+            let part = parts[k];
+            let mut value = value_of(g, part, spec);
+            if spec && is_number(type_at_node(g, part)) {
+                let start = cat3("rt_fit(", value, ", ");
+                value = cat3(start, line_number(g, i), ")");
+            }
+            let slot = cat3(cat3(buffer, "[", digits(k)), "] = ", value);
+            text_ = line(text_, join(slot, ";"));
+            k = k + 1;
+        }
+        let head2 = cat3("rt_slice ", name, " = {");
+        text_ = line(text_, cat3(head2, buffer, cat3(", ", count, ", 0};")));
+    }
+    text_
+}
+
+// Lists written out in the source live in the program itself.
+fn static_list(g: Gen, i: u64, out: [u64]) -> (more: [u64])
+    effects { alloc }
+{
+    let mut values: [u64] = [];
+    match kind_at(g.c, i) {
+        Kind::Text => {
+            let written = node_text(g.c, i);
+            let mut k = 1;
+            while k < len(written) && k + 1 < len(written)
+                decreases { len(written) - k }
+            {
+                values = push(values, written[k]);
+                k = k + 1;
+            }
+        }
+        Kind::Array => {
+            if all_numbers(g.c, i) {
+                let parts = kids(g.c, i);
+                let mut k = 0;
+                while k < len(parts)
+                    invariant { k <= len(parts) }
+                    decreases { len(parts) - k }
+                {
+                    let written = node_text(g.c, parts[k]);
+                    let mut number = 0;
+                    let mut j = 0;
+                    while j < len(written)
+                        invariant { j <= len(written) }
+                        decreases { len(written) - j }
+                    {
+                        let d = written[j];
+                        if number < 1000000000000000000 && d >= 48 && d <= 57 {
+                            number = number * 10 + (d - 48);
+                        }
+                        j = j + 1;
+                    }
+                    values = push(values, number);
+                    k = k + 1;
+                }
+            }
+        }
+        _ => {}
+    }
+    let mut text_ = out;
+    let is_list = match kind_at(g.c, i) {
+        Kind::Text => true,
+        Kind::Array => len(values) > 0,
+        _ => false,
+    };
+    if is_list {
+        let mut body: [u64] = [];
+        let mut k = 0;
+        while k < len(values)
+            invariant { k <= len(values) }
+            decreases { len(values) - k }
+        {
+            body = add(body, join(digits(values[k]), ","));
+            k = k + 1;
+        }
+        if len(values) == 0 { body = "0"; }
+        let head = cat3("static const uint64_t ", tag("s", i), "[] = {");
+        text_ = line(text_, cat3(head, body, "};"));
+    }
+    text_
+}
+
+fn emit_text(g: Gen, i: u64, out: [u64]) -> (more: [u64])
+    effects { alloc }
+{
+    let written = node_text(g.c, i);
+    let mut count = 0;
+    if len(written) >= 2 { count = len(written) - 2; }
+    let head = cat3("rt_slice ", temp(i), " = {");
+    line(out, cat3(head, tag("s", i), cat3(", ", digits(count), ", 0};")))
+}
+
+fn emit_index(g: Gen, i: u64, spec: bool, out: [u64]) -> (more: [u64])
+    effects { alloc }
+{
+    let base = value_of(g, kid(g.c, i, 0), spec);
+    let at = value_of(g, kid(g.c, i, 1), spec);
+    let t = type_at_node(g, i);
+    let place_ = tag("at", i);
+    let start = cat3("uint64_t ", place_, " = rt_index(");
+    let passed = cat3(base, ", ", at);
+    let mut text_ = line(out, cat3(start, passed, cat3(", ", line_number(g, i), ");")));
+    let item = cat3("((const ", ctype(g.c, t, false), " *)");
+    let read = cat3(item, base, cat3(".data)[", place_, "]"));
+    text_ = line(text_, declare_c(g.c, t, spec, temp(i), read));
+    text_
+}
+
+fn emit_struct(g: Gen, i: u64, spec: bool, out: [u64]) -> (more: [u64])
+    effects { alloc }
+{
+    let parts = kids(g.c, i);
+    let mut fields: [u64] = [];
+    let mut k = 0;
+    while k < len(parts)
+        invariant { k <= len(parts) }
+        decreases { len(parts) - k }
+    {
+        let init = parts[k];
+        let child = kid(g.c, init, 0);
+        let mut value = value_of(g, child, spec);
+        if spec && is_number(type_at_node(g, child)) {
+            let start = cat3("rt_fit(", value, ", ");
+            value = cat3(start, line_number(g, i), ")");
+        }
+        let field = cat3(".f_", node_text(g.c, init), " = ");
+        fields = add(fields, cat3(field, value, ", "));
+        k = k + 1;
+    }
+    let head = cat3(ctype(g.c, type_at_node(g, i), spec), " ", temp(i));
+    line(out, cat3(head, " = {", join(fields, "};")))
+}
+
+fn emit_variant(g: Gen, i: u64, spec: bool, out: [u64]) -> (more: [u64])
+    effects { alloc }
+{
+    let t = type_at_node(g, i);
+    let variant = node_text(g.c, kid(g.c, i, 0));
+    let payload = kid(g.c, i, 1);
+    let constant_ = cat3(cat3("rppv_", node_text(g.c, i), "__"), variant, "");
+    let mut inside_: [u64] = join(".tag = ", constant_);
+    if payload < len(g.c.nodes) {
+        let mut value = value_of(g, payload, spec);
+        if spec && is_number(type_at_node(g, payload)) {
+            let start = cat3("rt_fit(", value, ", ");
+            value = cat3(start, line_number(g, i), ")");
+        }
+        let member_ = cat3(", .u.p_", variant, " = ");
+        inside_ = add(inside_, join(member_, value));
+    }
+    let head = cat3(ctype(g.c, t, spec), " ", temp(i));
+    line(out, cat3(head, " = {", join(inside_, "};")))
+}
+
+fn emit_node(g: Gen, i: u64, spec: bool, out: [u64]) -> (more: [u64])
+    effects { alloc }
+{
+    let t = type_at_node(g, i);
+    let mut text_ = out;
+    match kind_at(g.c, i) {
+        Kind::Binary => { text_ = emit_binary(g, i, spec, text_); }
+        Kind::Call => { text_ = emit_call(g, i, spec, text_); }
+        Kind::Array => { text_ = emit_array(g, i, spec, text_); }
+        Kind::Text => { text_ = emit_text(g, i, text_); }
+        Kind::Index => { text_ = emit_index(g, i, spec, text_); }
+        Kind::Struct => { text_ = emit_struct(g, i, spec, text_); }
+        Kind::Variant => { text_ = emit_variant(g, i, spec, text_); }
+        Kind::Not => {
+            let inner = value_of(g, kid(g.c, i, 0), spec);
+            text_ = line(text_, declare_c(g.c, t, spec, temp(i), cat3("!(", inner, ")")));
+        }
+        Kind::Field => {
+            let base = value_of(g, kid(g.c, i, 0), spec);
+            let read = cat3(base, ".f_", node_text(g.c, i));
+            text_ = line(text_, declare_c(g.c, t, spec, temp(i), read));
+        }
+        Kind::Init => {}
+        Kind::Let => {
+            let name = join("v_", node_text(g.c, i));
+            let value = value_of(g, last_kid(g.c, i), spec);
+            text_ = line(text_, declare_c(g.c, t, spec, name, value));
+            text_ = line(text_, cat3("(void)", name, ";"));
+        }
+        Kind::LetMut => {
+            let name = join("v_", node_text(g.c, i));
+            let value = value_of(g, last_kid(g.c, i), spec);
+            text_ = line(text_, declare_c(g.c, t, spec, name, value));
+            text_ = line(text_, cat3("(void)", name, ";"));
+        }
+        Kind::Assign => {
+            let name = join("v_", node_text(g.c, i));
+            let value = value_of(g, kid(g.c, i, 0), spec);
+            text_ = line(text_, cat3(name, " = ", join(value, ";")));
+        }
+        Kind::Requires => {
+            let function = function_of(g.c, i);
+            let message = join("requires failed calling ", node_text(g.c, function));
+            text_ = check_line(g, kid(g.c, i, 0), message, text_);
+        }
+        Kind::Ensures => {
+            let function = function_of(g.c, i);
+            let message = join(node_text(g.c, function), " broke its promise (ensures)");
+            text_ = check_line(g, kid(g.c, i, 0), message, text_);
+        }
+        Kind::Invariant => {
+            text_ = check_line(g, kid(g.c, i, 0), "loop invariant failed", text_);
+        }
+        Kind::Decreases => {
+            let p = parent_of(g.c, i);
+            match kind_at(g.c, p) {
+                Kind::While => { text_ = emit_measure(g, i, p, text_); }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    text_
+}
+
+fn last_kid(c: Ctx, i: u64) -> (out: u64)
+    effects { alloc }
+{
+    let parts = kids(c, i);
+    if len(parts) > 0 { parts[len(parts) - 1] } else { len(c.nodes) }
+}
+
+fn emit_measure(g: Gen, i: u64, loop_: u64, out: [u64]) -> (more: [u64])
+    effects { alloc }
+{
+    let value = value_of(g, kid(g.c, i, 0), true);
+    let now = tag("now", i);
+    let was = tag("was", loop_);
+    let mut text_ = line(out, cat3("rt_num ", now, cat3(" = ", value, ";")));
+    let test = cat3("if (", tag("phase", loop_), " == 1 && !(");
+    let less = cat3(cat3(was, " >= 0 && ", now), " < ", was);
+    let fail = cat3(")) rt_fail(", line_number(g, loop_), ", ");
+    let message = cat3(fail, quoted("loop measure did not decrease"), ");");
+    text_ = line(text_, cat3(test, less, message));
+    line(text_, cat3(was, " = ", join(now, ";")))
+}
+
+// ---- after a subtree ends
+
+fn close_self(g: Gen, i: u64, spec: bool, out: [u64]) -> (more: [u64])
+    effects { alloc }
+{
+    let mut text_ = out;
+    match kind_at(g.c, i) {
+        Kind::ValueBlock => {
+            let value = value_of(g, last_kid(g.c, i), spec);
+            text_ = line(text_, cat3(temp(i), " = ", join(value, ";")));
+            text_ = line(text_, "}");
+        }
+        Kind::Block => { text_ = line(text_, "}"); }
+        Kind::While => { text_ = line(text_, "}"); }
+        Kind::Ensures => {
+            text_ = line(text_, cat3("goto ", tag("aft", i), ";"));
+            text_ = line(text_, "}");
+            text_ = line(text_, cat3(tag("skip", i), ":", " ;"));
+        }
+        Kind::Decreases => {
+            match kind_at(g.c, parent_of(g.c, i)) {
+                Kind::While => {}
+                _ => { text_ = line(text_, "}"); }
+            }
+        }
+        Kind::Function => { text_ = close_function(g, i, false, text_); }
+        Kind::Extern => { text_ = close_function(g, i, true, text_); }
+        _ => {}
+    }
+    text_
+}
+
+fn close_function(g: Gen, i: u64, external: bool, out: [u64]) -> (more: [u64])
+    effects { alloc }
+{
+    let result = part_of(g.c, i, true);
+    let name = join("v_", node_text(g.c, result));
+    let mut text_ = out;
+    if external {
+        let call = cat3(node_text(g.c, i), "(", join(argument_names(g, i), ")"));
+        text_ = line(text_, cat3(name, " = ", join(call, ";")));
+    } else {
+        let value = value_of(g, last_kid(g.c, i), false);
+        text_ = line(text_, cat3(name, " = ", join(value, ";")));
+    }
+    let parts = kids(g.c, i);
+    let mut k = 0;
+    while k < len(parts)
+        invariant { k <= len(parts) }
+        decreases { len(parts) - k }
+    {
+        let part = parts[k];
+        match kind_at(g.c, part) {
+            Kind::Ensures => {
+                text_ = line(text_, cat3("goto ", tag("go", part), ";"));
+                text_ = line(text_, cat3(tag("aft", part), ":", " ;"));
+            }
+            _ => {}
+        }
+        k = k + 1;
+    }
+    text_ = line(text_, cat3("return ", name, ";"));
+    line(text_, "}")
+}
+
+fn close_child(g: Gen, i: u64, p: u64, spec: bool, out: [u64]) -> (more: [u64])
+    effects { alloc }
+{
+    let mut text_ = out;
+    let n = position(g.c, i);
+    let parts = kids(g.c, p);
+    let last = len(parts) > 0 && n == len(parts) - 1;
+    match kind_at(g.c, p) {
+        Kind::If => {
+            if n > 0 {
+                let value = value_of(g, i, spec);
+                text_ = line(text_, cat3(temp(p), " = ", join(value, ";")));
+            }
+            if n > 0 && last { text_ = line(text_, "}"); }
+        }
+        Kind::When => {
+            if n > 0 && last { text_ = line(text_, "}"); }
+        }
+        Kind::Binary => {
+            let op = node_text(g.c, p);
+            if n == 1 && (equal(op, "&&") || equal(op, "||")) {
+                let value = value_of(g, i, spec);
+                text_ = line(text_, cat3(temp(p), " = ", join(value, ";")));
+                text_ = line(text_, "}");
+            }
+        }
+        Kind::Match => {
+            if n > 0 {
+                let value = value_of(g, last_kid(g.c, i), spec);
+                text_ = line(text_, cat3(temp(p), " = ", join(value, ";")));
+            }
+            if n > 0 && last { text_ = line(text_, "}"); }
+        }
+        Kind::Cases => {
+            if n > 0 && last { text_ = line(text_, "}"); }
+        }
+        Kind::While => {
+            if n == 0 {
+                let test = cat3("if (!(", value_of(g, i, spec), ")) break;");
+                text_ = line(text_, test);
+                text_ = line(text_, cat3("goto ", tag("body", p), ";"));
+                text_ = line(text_, "}");
+                text_ = line(text_, cat3(tag("skip", i), ":", " ;"));
+            } else if !last {
+                match kind_at(g.c, i) {
+                    Kind::Decreases => {    // go back to whoever asked
+                        let one = cat3("if (", tag("phase", p), " == 1) goto ");
+                        text_ = line(text_, cat3(one, tag("one", p), ";"));
+                        text_ = line(text_, cat3("goto ", tag("two", p), ";"));
+                    }
+                    _ => { text_ = line(text_, cat3("goto ", tag("aft", i), ";")); }
+                }
+                text_ = line(text_, "}");
+                text_ = line(text_, cat3(tag("skip", i), ":", " ;"));
+            }
+        }
+        _ => {}
+    }
+    text_
+}
+
+// ---- the pass
+
+fn is_clause(kind: Kind) -> (yes: bool)
+    effects {}
+{
+    is_contract(kind)
+}
+
+fn is_arm_name(c: Ctx, i: u64) -> (yes: bool)
+    effects {}
+{
+    let name = match kind_at(c, i) { Kind::Name => true, _ => false };
+    name
+}
+
+// Everything for one node: what opens here, the node, and what closes.
+fn write_node(g: Gen, i: u64, spec: bool, out: [u64]) -> (more: [u64])
+    effects { alloc }
+{
+    // Which subtrees begin here? Open the outermost first.
+    let mut starting: [u64] = [];
+    let mut p = i;
+    let mut steps = len(g.c.nodes);
+    while p < len(g.c.nodes) && p < len(g.c.first) && steps > 0
+        decreases { steps }
+    {
+        if g.c.first[p] == i { starting = push(starting, p); }
+        p = parent_of(g.c, p);
+        steps = steps - 1;
+    }
+    let mut text_ = out;
+    let mut k = len(starting);
+    while k > 0
+        invariant { k <= len(starting) }
+        decreases { k }
+    {
+        k = k - 1;
+        let node_ = starting[k];
+        let parent = parent_of(g.c, node_);
+        if parent < len(g.c.nodes) {
+            text_ = open_child(g, node_, parent, spec, text_);
+        }
+        text_ = open_self(g, node_, spec, text_);
+    }
+    text_ = emit_node(g, i, spec, text_);
+    text_ = close_self(g, i, spec, text_);
+    let parent = parent_of(g.c, i);
+    if parent < len(g.c.nodes) {
+        text_ = close_child(g, i, parent, spec, text_);
+    }
+    text_
+}
+
+// Contracts count with big numbers, so note whether node i is inside one.
+fn in_contract(c: Ctx, i: u64) -> (yes: bool)
+    effects {}
+{
+    let mut p = i;
+    let mut steps = len(c.nodes);
+    let mut found = false;
+    while p < len(c.nodes) && steps > 0
+        decreases { steps }
+    {
+        if is_clause(c.nodes[p].kind) { found = true; }
+        p = parent_of(c, p);
+        steps = steps - 1;
+    }
+    found
+}
+
+// Only the main file's `main` counts.
+fn skipped(g: Gen, i: u64, root_end: u64) -> (yes: bool)
+    effects { alloc }
+{
+    let function = function_of(g.c, i);
+    function < len(g.c.nodes) && where_is(g.c, function) >= root_end
+        && equal(node_text(g.c, function), "main")
+}
+
+// ---- types and prototypes
+
+fn done_already(done: [u64], k: u64) -> (yes: bool)
+    effects {}
+{
+    contains(done, k)
+}
+
+fn write_type(c: Ctx, decl: TypeDecl, out: [u64]) -> (more: [u64])
+    effects { alloc }
+{
+    let mut text_ = out;
+    let mut fields: [u64] = [];
+    let mut tags: [u64] = [];
+    let mut m = 0;
+    while m < len(decl.members)
+        invariant { m <= len(decl.members) }
+        decreases { len(decl.members) - m }
+    {
+        let member_ = decl.members[m];
+        let constant_ = cat3(cat3("rppv_", decl.name, "__"), member_.name, ", ");
+        tags = add(tags, constant_);
+        if member_.typed {
+            let prefix = if decl.variants { " p_" } else { " f_" };
+            let field = cat3(ctype(c, member_.kind, false), prefix, member_.name);
+            fields = add(fields, join(field, "; "));
+        }
+        m = m + 1;
+    }
+    let mut inside_ = fields;
+    if decl.variants {
+        text_ = line(text_, cat3("enum { ", tags, "};"));
+        inside_ = "uint64_t tag; ";
+        if len(fields) > 0 {
+            inside_ = add(inside_, cat3("union { ", fields, "} u; "));
+        }
+    }
+    let head = cat3("typedef struct { ", inside_, "} rpps_");
+    line(text_, cat3(head, decl.name, ";"))
+}
+
+// C wants a type before it is used, whatever order the files came in.
+fn write_types(c: Ctx, out: [u64]) -> (more: [u64])
+    effects { alloc }
+{
+    let mut text_ = out;
+    let mut done: [u64] = [];
+    let mut pass = 0;
+    while pass < len(c.decls)
+        decreases { len(c.decls) - pass }
+    {
+        let mut k = 0;
+        while k < len(c.decls)
+            invariant { k <= len(c.decls) }
+            decreases { len(c.decls) - k }
+        {
+            let decl = c.decls[k];
+            let mut ready = !done_already(done, k);
+            let mut m = 0;
+            while m < len(decl.members)
+                invariant { m <= len(decl.members) }
+                decreases { len(decl.members) - m }
+            {
+                let t = decl.members[m].kind;
+                if decl.members[m].typed && t.depth == 0 && t.base >= 2 && t.base - 2 < len(c.decls) {
+                    if !done_already(done, t.base - 2) { ready = false; }
+                }
+                m = m + 1;
+            }
+            if ready {
+                text_ = write_type(c, decl, text_);
+                done = push(done, k);
+            }
+            k = k + 1;
+        }
+        pass = pass + 1;
+    }
+    text_
+}
+
+fn write_prototypes(g: Gen, root_end: u64, out: [u64]) -> (more: [u64])
+    effects { alloc }
+{
+    let mut text_ = out;
+    let mut i = 0;
+    while i < len(g.c.nodes)
+        invariant { i <= len(g.c.nodes) }
+        decreases { len(g.c.nodes) - i }
+    {
+        if is_function(g.c.nodes[i].kind) && !skipped(g, i, root_end) {
+            match g.c.nodes[i].kind {
+                Kind::Extern => {
+                    text_ = line(text_, join(signature_c(g, i, ""), ";"));
+                }
+                _ => {}
+            }
+            text_ = line(text_, join(signature_c(g, i, "rpp_"), ";"));
+        }
+        i = i + 1;
+    }
+    text_
+}
+
+// ---- printing what main returns
+
+fn show(c: Ctx, code: [u64], t: Type, level_: u64, out: [u64]) -> (more: [u64])
+    requires { level_ <= 20 }
+    effects { alloc }
+    decreases { 20 - level_ }
+{
+    let mut text_ = out;
+    if level_ == 20 {
+        text_ = line(text_, "/* nested too deeply to print */");
+    } else if t.depth > 0 {
+        let index = tag("i", level_);
+        let head = cat3("putchar(91); for (uint64_t ", index, " = 0; ");
+        let test = cat3(index, " < ", cat3(code, ".len; ", index));
+        text_ = line(text_, cat3(head, test, "++) {"));
+        text_ = line(text_, cat3("if (", index, ") { putchar(44); putchar(32); }"));
+        let item = item_of(t);
+        let cast = cat3("((const ", ctype(c, item, false), " *)");
+        let read = cat3(cast, code, cat3(".data)[", index, "]"));
+        text_ = show(c, read, item, level_ + 1, text_);
+        text_ = line(text_, "} putchar(93);");
+    } else if t.base == 0 {
+        let format = cat3("printf(", quoted("%llu"), ", (unsigned long long)");
+        text_ = line(text_, cat3(format, code, ");"));
+    } else if t.base == 1 {
+        let words = cat3(quoted("true"), " : ", quoted("false"));
+        text_ = line(text_, cat3(cat3("fputs(", code, " ? "), words, ", stdout);"));
+    } else if t.base - 2 < len(c.decls) && t.base >= 2 {
+        let decl = c.decls[t.base - 2];
+        if !decl.variants {
+            let open = quoted(join(decl.name, " { "));
+            text_ = line(text_, cat3("fputs(", open, ", stdout);"));
+        }
+        let mut m = 0;
+        while m < len(decl.members)
+            invariant { m <= len(decl.members) }
+            decreases { len(decl.members) - m }
+        {
+            let member_ = decl.members[m];
+            if decl.variants {
+                let constant_ = cat3(cat3("rppv_", decl.name, "__"), member_.name, ") {");
+                let start = if m == 0 { "if (" } else { "else if (" };
+                text_ = line(text_, cat3(start, code, join(".tag == ", constant_)));
+                let mut label = cat3(decl.name, "::", member_.name);
+                if member_.typed { label = push(label, 40); }
+                text_ = line(text_, cat3("fputs(", quoted(label), ", stdout);"));
+                if member_.typed {
+                    let read = cat3(code, ".u.p_", member_.name);
+                    text_ = show(c, read, member_.kind, level_ + 1, text_);
+                    text_ = line(text_, "putchar(41);");
+                }
+                text_ = line(text_, "}");
+            } else {
+                if m > 0 { text_ = line(text_, "putchar(44); putchar(32);"); }
+                let label = quoted(join(member_.name, ": "));
+                text_ = line(text_, cat3("fputs(", label, ", stdout);"));
+                let read = cat3(code, ".f_", member_.name);
+                text_ = show(c, read, member_.kind, level_ + 1, text_);
+            }
+            m = m + 1;
+        }
+        if !decl.variants {
+            text_ = line(text_, cat3("fputs(", quoted(" }"), ", stdout);"));
+        }
+    }
+    text_
+}
+
+// The C main: hand over the argument, then print or exit with the result.
+fn write_main(g: Gen, root_end: u64, out: [u64]) -> (more: [u64])
+    effects { alloc }
+{
+    let mut entry = len(g.c.nodes);
+    let mut i = 0;
+    while i < len(g.c.nodes)
+        invariant { i <= len(g.c.nodes) }
+        decreases { len(g.c.nodes) - i }
+    {
+        if is_function(g.c.nodes[i].kind) && !skipped(g, i, root_end)
+            && equal(node_text(g.c, i), "main") {
+            entry = i;
+        }
+        i = i + 1;
+    }
+    let mut text_ = out;
+    if entry < len(g.c.nodes) {
+        let takes = len(argument_names(g, entry)) > 0;
+        let sig = signature(g.c, entry);
+        let t = sig.result;
+        let effects_ = declaration(g.c.nodes, g.c.first, entry);
+        let talks = allows(g.c.s, effects_.declared, "io") && t.depth == 0 && t.base < 2;
+        text_ = line(text_, "int main(int argc, char **argv) {");
+        let mut passed: [u64] = [];
+        if takes {
+            text_ = line(text_, "if (argc != 2) return 2;");
+            text_ = line(text_, "size_t n = strlen(argv[1]);");
+            text_ = line(text_, "uint64_t *bytes = rt_alloc(n * sizeof *bytes);");
+            text_ = line(text_, "for (size_t i = 0; i < n; i++) bytes[i] = (unsigned char)argv[1][i];");
+            passed = "(rt_slice){bytes, n, 0}";
+        } else {
+            text_ = line(text_, "(void)argc; (void)argv;");
+        }
+        let call = cat3("rpp_main(", passed, ")");
+        text_ = line(text_, declare_c(g.c, t, false, "r", call));
+        if talks && t.base == 0 {
+            text_ = line(text_, "rpp_free_all();");
+            text_ = line(text_, "return r > 255 ? 255 : (int)r;");
+        } else if talks {
+            text_ = line(text_, "rpp_free_all();");
+            text_ = line(text_, "return r ? 0 : 1;");
+        } else {
+            text_ = show(g.c, "r", t, 0, text_);
+            text_ = line(text_, "putchar(10);");
+            text_ = line(text_, "rpp_free_all();");
+            text_ = line(text_, "return 0;");
+        }
+        text_ = line(text_, "}");
+    }
+    text_
+}
+
+fn generate(s: [u64], nodes: [Node], root_end: u64, runtime: [u64]) -> (out: [u64])
+    effects { alloc }
+{
+    let first = starts(nodes);
+    let parents = parents_of(nodes);
+    let names = type_names(s, nodes);
+    let early = Ctx { s: s, nodes: nodes, first: first, parents: parents, decls: names, sigs: [] };
+    let decls = type_table(early);
+    let c = Ctx { s: s, nodes: nodes, first: first, parents: parents, decls: decls, sigs: [] };
+    let typed = type_program(s, nodes);
+    let g = Gen { c: c, types: typed.types, lines: number_lines(s) };
+
+    let mut text_: [u64] = [];
+    text_ = line(text_, "#include <stdbool.h>");
+    text_ = line(text_, "#include <stdint.h>");
+    text_ = line(text_, "struct rt_list;");
+    text_ = line(text_, "typedef struct { const void *data; uint64_t len; struct rt_list *list; } rt_slice;");
+    text_ = add(text_, runtime);
+    text_ = write_types(c, text_);
+    text_ = write_prototypes(g, root_end, text_);
+    let mut i = 0;
+    while i < len(nodes)
+        invariant { i <= len(nodes) }
+        decreases { len(nodes) - i }
+    {
+        if !skipped(g, i, root_end) { text_ = static_list(g, i, text_); }
+        i = i + 1;
+    }
+    let mut j = 0;
+    while j < len(nodes)
+        invariant { j <= len(nodes) }
+        decreases { len(nodes) - j }
+    {
+        if !skipped(g, j, root_end) {
+            text_ = write_node(g, j, in_contract(c, j), text_);
+        }
+        j = j + 1;
+    }
+    write_main(g, root_end, text_)
+}
+
+fn main(path: [u64]) -> (status: u64)
+    effects { alloc, fs, io }
+{
+    let program = load(path);
+    let runtime = read_file("runtime/rpp_runtime.c");
+    if !program.ok {
+        let told = print(join("cannot read the files of ", path));
+        2
+    } else if len(runtime) != 1 {
+        let told = print("cannot read runtime/rpp_runtime.c");
+        2
+    } else {
+        match parse_program(program.source) {
+            Output::Tree(nodes) => {
+                let summary = check_program(program.source, nodes);
+                let typed = type_program(program.source, nodes);
+                if len(typed.issues) > 0 || len(summary.problems) > 0 {
+                    report_all(program, path, summary, typed.issues)
+                } else {
+                    let root_end = if len(program.starts) > 1 {
+                        program.starts[1]
+                    } else {
+                        len(program.source)
+                    };
+                    let code = generate(program.source, nodes, root_end, runtime[0]);
+                    if write_file("build/out.c", code) {
+                        let told = print("wrote build/out.c");
+                        0
+                    } else {
+                        let told = print("cannot write build/out.c");
+                        2
+                    }
+                }
+            }
+            Output::Error(at) => {
+                let told = print(join(place(program, at), "cannot parse this"));
+                2
+            }
+        }
+    }
+}

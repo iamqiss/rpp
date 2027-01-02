@@ -74,6 +74,22 @@ static inline uint64_t rt_mod(uint64_t a, uint64_t b, int line) {
     if (!b) rt_fail(line, "division by zero");
     return a % b;
 }
+/* Contract arithmetic for the backend written in R++. */
+static inline rt_num rt_cadd(rt_num a, rt_num b, int line) {
+    rt_num r;
+    if (__builtin_add_overflow(a, b, &r)) rt_fail(line, "contract number too large");
+    return r;
+}
+static inline rt_num rt_csub(rt_num a, rt_num b, int line) {
+    rt_num r;
+    if (__builtin_sub_overflow(a, b, &r)) rt_fail(line, "contract number too large");
+    return r;
+}
+static inline rt_num rt_cmul(rt_num a, rt_num b, int line) {
+    rt_num r;
+    if (__builtin_mul_overflow(a, b, &r)) rt_fail(line, "contract number too large");
+    return r;
+}
 /* Contracts divide like mathematics: the quotient rounds down. */
 static inline rt_num rt_floordiv(rt_num a, rt_num b, int line) {
     if (!b) rt_fail(line, "division by zero");

@@ -13,7 +13,7 @@ from rpp.interp import call, show
 from rpp.prover import panic_errors, verify
 from rpp.syntax import RppError, lex, parse
 from tools.effects import load as load_effects
-from tools.effects import messages
+from tools.effects import messages, with_imports
 from tools.outline import load as load_outline
 from tools.outline import outline
 from tools.parse import build, parse_with_rpp
@@ -226,16 +226,21 @@ class FullParserTests(unittest.TestCase):
             subprocess.run([find_compiler(), "-std=c11", "-DRPP_NO_MAIN",
                             "-o", program, program + ".c",
                             program + "_driver.c"], check=True)
+            whole = os.path.join(folder, "whole.rpp")
             for path in glob.glob("examples/*.rpp"):
-                done = subprocess.run([program, path], capture_output=True,
+                # "Name {" is a struct only if the parser has seen it declared,
+                # so hand over the imports too, as the checker does.
+                parts = with_imports(path)
+                data = "\n".join(text for _, text in parts).encode()
+                with open(whole, "wb") as handle:
+                    handle.write(data)
+                done = subprocess.run([program, whole], capture_output=True,
                                       text=True, check=True)
                 nodes = [(kinds[int(k)], int(a), int(b), int(c)) for k, a, b, c
                          in map(str.split, done.stdout.splitlines())]
-                with open(path, "rb") as handle:
-                    data = handle.read()
-                self.assertEqual(sorted(build(nodes, data)),
-                                 sorted(declarations(data.decode(), "examples")),
-                                 path)
+                wanted = [tree for name, text in parts
+                          for tree in declarations(text, os.path.dirname(name))]
+                self.assertEqual(sorted(build(nodes, data)), sorted(wanted), path)
 
 
 def messages_from_python(source):

@@ -36,6 +36,15 @@ Needs a C compiler (in Termux: `pkg install clang`).
 
 ## Self-hosting
 
+**R++ can compile itself.** `examples/compile.rpp` checks a program and writes
+it as C. Its C output for its own source is saved in `bootstrap/rpp.c`, so the
+compiler can be built with no Python at all:
+
+    sh bootstrap.sh
+    build/rpp examples/bank.rpp && cc build/out.c -o build/bank && build/bank
+
+The prover is still written in Python.
+
 The lexer and the parser are now written in R++ too. The parser builds the same
 trees as the Python one, including for its own source:
 

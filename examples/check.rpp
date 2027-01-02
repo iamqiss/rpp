@@ -13,6 +13,9 @@ struct Sig { name: [u64], params: [Type], result: Type }
 struct Local { name: [u64], kind: Type, at: u64, mutable: bool, result: bool }
 struct Issue { at: u64, message: [u64] }
 
+// The type of every node, which the C backend needs too.
+struct Typed { types: [Type], issues: [Issue] }
+
 // What stays the same while one program is checked.
 struct Ctx {
     s: [u64],
@@ -914,7 +917,7 @@ fn declare(locals: [Local], name: [u64], kind: Type, at: u64, mutable: bool) -> 
 
 // ---- one pass over the tree
 
-fn check_types(c: Ctx) -> (out: [Issue])
+fn check_types(c: Ctx) -> (out: Typed)
     effects { alloc }
 {
     let mut types: [Type] = [];
@@ -1097,7 +1100,7 @@ fn check_types(c: Ctx) -> (out: [Issue])
         types = push(types, kind);
         i = i + 1;
     }
-    issues
+    Typed { types: types, issues: issues }
 }
 
 // Leaving a block or an arm forgets what was declared inside it.
@@ -1139,7 +1142,7 @@ fn type_let(c: Ctx, i: u64, types: [Type], locals: [Local], found: [Issue]) -> (
     Got { kind: kind, issues: issues }
 }
 
-fn type_program(s: [u64], nodes: [Node]) -> (out: [Issue])
+fn type_program(s: [u64], nodes: [Node]) -> (out: Typed)
     effects { alloc }
 {
     let first = starts(nodes);
@@ -1195,8 +1198,8 @@ fn main(path: [u64]) -> (status: u64)
         match parse_program(program.source) {
             Output::Tree(nodes) => {
                 let summary = check_program(program.source, nodes);
-                let issues = type_program(program.source, nodes);
-                report_all(program, path, summary, issues)
+                let typed = type_program(program.source, nodes);
+                report_all(program, path, summary, typed.issues)
             }
             Output::Error(at) => {
                 let told = print(join(place(program, at), "cannot parse this"));

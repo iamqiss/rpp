@@ -113,6 +113,14 @@
 - A `main` that declares `io` and returns a `u64` or `bool` prints nothing by
   itself: the result is the exit status.
 
+## The compiler written in R++
+`examples/compile.rpp` compiles itself. It differs from the Python one:
+- It has no prover yet, so it proves nothing and does not ask for `panic` or
+  prove that recursion ends. Every run-time check is still in the output.
+- A contract whose numbers pass 128 bits stops the program.
+- It enforces the type and effect rules, but not yet a few rarer ones, such as
+  two functions with the same name.
+
 ## Trusted
 The parser, checker, prover, C backend, C compiler and Python itself. The prover has tests, but no
 formal proof of its own correctness. Proven checks still run for now.
